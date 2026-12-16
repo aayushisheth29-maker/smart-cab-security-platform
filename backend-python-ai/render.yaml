@@ -40,3 +40,13 @@ services:
         sync: false
       - key: TWILIO_FROM_NUMBER
         sync: false
+      # 💳 Online payments (Razorpay). Get keys at dashboard.razorpay.com -> Settings -> API Keys.
+      # Leave unset to keep the Pay button hidden (payments simply stay off).
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      # Webhook: add https://<your-service>.onrender.com/api/payments/webhook in Razorpay
+      # (events: payment.captured, order.paid, payment.failed) and paste its secret here.
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false

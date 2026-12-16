@@ -5,6 +5,7 @@ import {
   Calendar, CheckCircle2, XCircle, Clock, Siren, RefreshCw, LogIn,
 } from 'lucide-react';
 import { apiFetch } from './api';
+import PayButton from './components/PayButton';
 
 const STATUS_META = {
   REQUESTED: { label: 'Requested', color: 'bg-slate-100 text-slate-700' },
@@ -98,6 +99,10 @@ function RideCard({ ride, onTrack }) {
           <span className="flex items-center gap-1 text-blue-600 font-semibold"><Clock className="h-3.5 w-3.5" /> ~{ride.etaMinutes} min away</span>
         )}
       </div>
+
+      {ride.status !== 'CANCELLED' && ride.id != null && (
+        <PayButton tripId={ride.id} trip={ride} className="mt-4" />
+      )}
 
       <div className="mt-4 flex gap-2">
         {ACTIVE.includes(ride.status) && ride.status !== 'DANGER' && (

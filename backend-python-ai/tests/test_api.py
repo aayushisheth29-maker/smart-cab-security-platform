@@ -51,6 +51,13 @@ def _token(email="aayushi@example.com", password="smartcab123"):
     return res.json()["token"]
 
 
+def _upload_hdr(app_id):
+    """Applicant's secret upload token (returned only by POST /api/drivers/apply)."""
+    from main import DRIVER_APPLICATIONS
+    app_rec = next(a for a in DRIVER_APPLICATIONS if a["id"] == app_id)
+    return {"X-Upload-Token": app_rec["uploadToken"]}
+
+
 # ---------------------------------------------------------------------------
 # Security
 # ---------------------------------------------------------------------------
@@ -284,7 +291,7 @@ def test_admin_approves_application_into_fleet():
     # Admin-only: no key -> 401
     assert client.post(f"/api/admin/driver-applications/{app_id}/approve").status_code == 401
     # Gated flow: docs + cleared background check, then approval.
-    res_docs = client.post(f"/api/drivers/apply/{app_id}/documents",
+    res_docs = client.post(f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
                 files={"licencePhoto": ("l.png", _fake_png_bytes((200, 60, 60)), "image/png"),
                        "vehiclePhoto": ("v.png", _fake_png_bytes((60, 120, 200)), "image/png")})
     assert res_docs.status_code == 200, res_docs.text
@@ -336,7 +343,7 @@ def test_documents_upload_and_admin_download():
     app = _apply_driver(full_name="Doc Uploader")
     app_id = app["application"]["id"]
     res = client.post(
-        f"/api/drivers/apply/{app_id}/documents",
+        f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
         files={
             "licencePhoto": ("licence.png", _fake_png_bytes((200, 60, 60)), "image/png"),
             "vehiclePhoto": ("vehicle.png", _fake_png_bytes((60, 120, 200)), "image/png"),
@@ -355,7 +362,7 @@ def test_documents_upload_and_admin_download():
     assert ok.status_code == 200
     assert ok.headers["content-type"].startswith("image/")
     # Reject bad file type
-    bad = client.post(f"/api/drivers/apply/{app_id}/documents",
+    bad = client.post(f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
                       files={"licencePhoto": ("x.exe", b"123456789012345678901234567890", "application/x-msdownload")})
     assert bad.status_code == 400
 
@@ -368,7 +375,7 @@ def test_approval_requires_cleared_background_and_docs():
                       headers={"X-Admin-Key": ADMIN_KEY})
     assert res.status_code == 400
     # 2) Upload docs (distinct real photos → auto-check OK)
-    client.post(f"/api/drivers/apply/{app_id}/documents",
+    client.post(f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
                 files={"licencePhoto": ("l.png", _fake_png_bytes((200, 60, 60)), "image/png"),
                        "vehiclePhoto": ("v.png", _fake_png_bytes((60, 120, 200)), "image/png")})
     # 3) Clear background check
@@ -408,10 +415,15 @@ def _new_trip():
 
 def test_rider_verify_records_proof():
     trip = _new_trip()
-    res = client.post(f"/api/trips/{trip['id']}/rider-verify",
-                      json={"verified": True, "method": "ID shown at pickup"})
+    url = f"/api/trips/{trip['id']}/rider-verify"
+    body = {"verified": True, "method": "ID shown at pickup"}
+    # Used to be open to anyone AND returned the full trip incl. its secret
+    # accessToken, so walking sequential ids harvested every ride's token.
+    assert client.post(url, json=body).status_code in (401, 403)
+    res = client.post(url, json=body, headers={"X-Trip-Token": trip["accessToken"]})
     assert res.status_code == 200
     assert res.json()["trip"]["riderVerified"] is True
+    assert "accessToken" not in res.json()["trip"]
 
 
 def test_driver_alert_flow_and_admin_exoneration():
@@ -419,7 +431,7 @@ def test_driver_alert_flow_and_admin_exoneration():
     res = client.post(f"/api/trips/{trip['id']}/driver-alert", json={
         "reason": "Suspected illegal items in bag",
         "notes": "Rider refused inspection",
-    })
+    }, headers={"X-Trip-Token": trip["accessToken"]})
     assert res.status_code == 200, res.text
     alert = res.json()["alert"]
     assert alert["status"] == "OPEN"
@@ -427,7 +439,8 @@ def test_driver_alert_flow_and_admin_exoneration():
     assert "exonerate" in res.json()["guide"].lower()
     # Attach evidence
     ev = client.post(f"/api/trips/{trip['id']}/driver-alerts/{alert['id']}/evidence",
-                     files={"file": ("proof.png", _fake_png_bytes(), "image/png")})
+                     files={"file": ("proof.png", _fake_png_bytes(), "image/png")},
+                     headers={"X-Trip-Token": trip["accessToken"]})
     assert ev.status_code == 200
     # Admin exonerates the driver
     ok = client.post(f"/api/admin/driver-alerts/{alert['id']}/resolve",
@@ -440,7 +453,8 @@ def test_driver_alert_flow_and_admin_exoneration():
 
 def test_driver_alert_requires_reason():
     trip = _new_trip()
-    res = client.post(f"/api/trips/{trip['id']}/driver-alert", json={"reason": ""})
+    res = client.post(f"/api/trips/{trip['id']}/driver-alert", json={"reason": ""},
+                      headers={"X-Trip-Token": trip["accessToken"]})
     assert res.status_code == 400
 
 
@@ -527,7 +541,7 @@ def test_doc_screening_rejects_corrupt_or_tiny_upload_and_blocks_approval():
     app = _apply_driver(full_name="Bad Uploader")
     app_id = app["application"]["id"]
     # Corrupt file renamed to .png → server accepts (>50 bytes), auto-check REJECTED
-    res = client.post(f"/api/drivers/apply/{app_id}/documents",
+    res = client.post(f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
                       files={"licencePhoto": ("licence.png", b"not-a-png-just-text-bytes-padded-" * 3, "image/png")})
     assert res.status_code == 200, res.text
     assert res.json()["documents"][0]["check"]["status"] == "REJECTED"
@@ -536,7 +550,7 @@ def test_doc_screening_rejects_corrupt_or_tiny_upload_and_blocks_approval():
     from PIL import Image
     tiny = BytesIO()
     Image.new("RGB", (1, 1), (0, 0, 0)).save(tiny, format="PNG")
-    res2 = client.post(f"/api/drivers/apply/{app_id}/documents",
+    res2 = client.post(f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
                        files={"vehiclePhoto": ("v.png", tiny.getvalue(), "image/png")})
     assert res2.status_code == 200
     assert res2.json()["documents"][0]["check"]["status"] == "REJECTED"
@@ -553,7 +567,7 @@ def test_doc_screening_detects_duplicate_photo_across_types():
     app = _apply_driver(full_name="Same Photo Guy")
     app_id = app["application"]["id"]
     same = _fake_png_bytes((120, 40, 40))  # identical bytes for both slots
-    res = client.post(f"/api/drivers/apply/{app_id}/documents",
+    res = client.post(f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
                       files={"licencePhoto": ("l.png", same, "image/png"),
                              "vehiclePhoto": ("v.png", same, "image/png")})
     assert res.status_code == 200, res.text
@@ -573,7 +587,7 @@ def test_doc_screening_marks_unusual_shape_as_review_not_rejected():
     app = _apply_driver(full_name="Portrait Vehicle")
     app_id = app["application"]["id"]
     # Very tall, narrow "photo" → REVIEW, but still owner-decidable (not blocked)
-    res = client.post(f"/api/drivers/apply/{app_id}/documents",
+    res = client.post(f"/api/drivers/apply/{app_id}/documents", headers=_upload_hdr(app_id),
                       files={"vehiclePhoto": ("v.png", _fake_png_bytes((200, 60, 60), size=(300, 2000)), "image/png")})
     assert res.status_code == 200
     assert res.json()["documents"][0]["check"]["status"] == "REVIEW"
@@ -711,7 +725,7 @@ def test_agent_endpoint_resolves_active_ride_for_context():
     trip = _book_trip_for_agent()
     res = client.post("/api/agent", json={
         "message": "Where is my driver?", "language": "en", "rideCode": trip["rideCode"],
-    })
+    }, headers={"X-Trip-Token": trip["accessToken"]})
     assert res.status_code == 200, res.text
     assert res.json()["activeRideCode"] == trip["rideCode"]
 
@@ -756,3 +770,441 @@ def test_video_chunk_media_type_preserved_end_to_end():
     chunk_id = got.headers["X-Chunk-Id"]
     got2 = client.get(f"/api/video/stream/{link_id}/chunk/{chunk_id}")
     assert got2.headers["content-type"].startswith("video/webm")
+
+
+# ===========================================================================
+# 🔐 SECURITY REGRESSION TESTS
+# ===========================================================================
+def _guest_trip(**overrides):
+    body = {"riderName": "Guest Rider", "pickupLocation": "A", "dropoffLocation": "B",
+            "distanceKm": 10, "selectedCar": "SmartMini"}
+    body.update(overrides)
+    res = client.post("/api/trips", json=body)
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_create_trip_ignores_client_fare_status_and_issues_token():
+    trip = _guest_trip(fare=1, status="COMPLETED", baseFare=0, surgeMultiplier=0.01)
+    assert trip["fare"] > 1                       # server-computed, not the client's ₹1
+    assert trip["status"] == "DRIVER_ASSIGNED"    # lifecycle can't be skipped
+    assert trip["paymentStatus"] == "UNPAID"
+    assert len(trip["accessToken"]) >= 24
+
+
+@pytest.mark.parametrize("bad", [0, -5, 100000])
+def test_create_trip_rejects_absurd_distance(bad):
+    res = client.post("/api/trips", json={"pickupLocation": "A", "dropoffLocation": "B", "distanceKm": bad})
+    assert res.status_code == 400
+
+
+def test_trip_lists_are_not_public():
+    trip = _guest_trip()
+    assert client.get("/api/trips").json() == []
+    assert client.get("/api/bookings").json() == []
+    admin = client.get("/api/trips", headers={"X-Admin-Key": ADMIN_KEY}).json()
+    assert trip["id"] in [t["id"] for t in admin]
+    assert all("accessToken" not in t for t in admin)
+
+
+def test_logged_in_user_only_lists_own_trips():
+    a, b = _signup(), _signup()
+    for u in (a, b):
+        res = client.post("/api/trips", json={"pickupLocation": "A", "dropoffLocation": "B", "distanceKm": 5},
+                          headers={"Authorization": f"Bearer {u['token']}"})
+        assert res.status_code == 200
+    mine = client.get("/api/trips", headers={"Authorization": f"Bearer {a['token']}"}).json()
+    assert len(mine) == 1 and mine[0]["userId"] == a["id"]
+
+
+def test_get_trip_requires_ride_token_owner_or_admin():
+    trip = _guest_trip()
+    url = f"/api/trips/{trip['id']}"
+    assert client.get(url).status_code in (401, 403)
+    assert client.get(url, headers={"X-Trip-Token": "wrong"}).status_code in (401, 403)
+    ok = client.get(url, headers={"X-Trip-Token": trip["accessToken"]})
+    assert ok.status_code == 200 and "accessToken" not in ok.json()
+    assert client.get(url, headers={"X-Admin-Key": ADMIN_KEY}).status_code == 200
+
+
+def test_trip_status_update_requires_access():
+    trip = _guest_trip()
+    url = f"/api/trips/{trip['id']}/status"
+    assert client.post(url, json={"status": "CANCELLED"}).status_code in (401, 403)
+    res = client.post(url, json={"status": "CANCELLED"}, headers={"X-Trip-Token": trip["accessToken"]})
+    assert res.status_code == 200 and res.json()["status"] == "CANCELLED"
+
+
+def test_sos_alias_works_and_strangers_get_minimal_view():
+    trip = _guest_trip()
+    # The old alias crashed (TypeError -> 500). Anonymous SOS must still work...
+    res = client.put(f"/api/bookings/{trip['id']}/sos")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["status"] == "SOS_RECORDED"
+    # ...but must not leak the ride's private details to a non-owner.
+    assert "driver" not in body["trip"] and "accessToken" not in body["trip"]
+    assert len(EMERGENCIES) == 1
+    # The ride holder still gets the full record.
+    full = client.put(f"/api/trips/{trip['id']}/sos", headers={"X-Trip-Token": trip["accessToken"]})
+    assert full.status_code == 200 and "emergency" in full.json() and "driver" in full.json()["trip"]
+
+
+def test_sos_cannot_be_used_to_claim_someone_elses_guest_ride():
+    trip = _guest_trip()
+    stranger = _signup()
+    client.put(f"/api/trips/{trip['id']}/sos", headers={"Authorization": f"Bearer {stranger['token']}"})
+    assert not next(t for t in TRIPS if t["id"] == trip["id"]).get("userId")
+
+
+def test_evidence_listing_is_admin_only():
+    assert client.get("/api/evidence").status_code == 401
+    assert client.get("/api/evidence", headers={"X-Admin-Key": ADMIN_KEY}).status_code == 200
+
+
+def test_evidence_upload_sanitises_filename_and_lists_it():
+    res = client.post("/api/evidence/upload", files={"file": ("../../etc/pass wd?.bin", b"x" * 200)})
+    assert res.status_code == 200
+    name = res.json()["file"]
+    assert "/" not in name and ".." not in name and " " not in name and "?" not in name
+
+
+def test_video_evidence_endpoint_checks_key_and_does_not_crash():
+    files = {"file": ("v.webm", b"x" * 300, "video/webm")}
+    # Used to raise NameError (HTTP 500) on EVERY call, and returned 200 for a wrong key.
+    bad = client.post("/api/video/upload-evidence", files=files, data={"driver_id": "7", "api_key": "nope"})
+    assert bad.status_code == 401
+    good = client.post("/api/video/upload-evidence", files={"file": ("v.webm", b"x" * 300, "video/webm")},
+                       data={"driver_id": "../../evil", "api_key": "sk_test_smartcab_vault_9982"})
+    assert good.status_code == 200, good.text
+    import os, main as main_mod
+    saved = good.json()["file_path"]
+    assert os.path.dirname(os.path.abspath(saved)) == os.path.abspath(main_mod.EVIDENCE_VAULT_DIR)
+
+
+@pytest.mark.parametrize("evil", ["%2e%2e", "..", "a%2Fb", "x" * 80])
+def test_video_and_track_endpoints_reject_unsafe_link_ids(evil):
+    for method, path in (("get", f"/api/video/stream/{evil}/meta"),
+                         ("get", f"/api/location/track/{evil}")):
+        res = getattr(client, method)(path)
+        assert res.status_code in (400, 404), (path, res.status_code)
+
+
+def test_share_links_need_unguessable_ids():
+    base = {"bookingId": 1, "riderName": "R"}
+    weak = client.post("/api/location/share", json={**base, "linkId": "RIDE_12_lx3k"})
+    assert weak.status_code == 400
+    minted = client.post("/api/location/share", json=base).json()
+    assert len(minted["linkId"]) >= 24
+    strong = "RIDE_" + "a1b2c3d4e5" * 3
+    assert client.post("/api/location/share", json={**base, "linkId": strong}).json()["linkId"] == strong
+
+
+def test_ping_rejects_out_of_range_coordinates():
+    link = client.post("/api/location/share", json={"bookingId": 1}).json()["linkId"]
+    res = client.post(f"/api/location/track/{link}/ping", json={"lat": 999, "lng": 10})
+    assert res.status_code == 400
+
+
+def test_agent_never_resolves_a_ride_the_caller_cannot_access():
+    victim = _guest_trip()
+    # Anonymous caller who merely knows the (sequential, guessable) ride code:
+    res = client.post("/api/agent", json={"message": "where is the driver?", "rideCode": victim["rideCode"]})
+    assert res.status_code == 200
+    assert res.json()["activeRideCode"] is None
+    # ...and no "newest active ride" fallback for anonymous callers either.
+    res2 = client.post("/api/agent", json={"message": "where is my driver?"})
+    assert res2.json()["activeRideCode"] is None
+
+
+def test_agent_tools_are_pinned_to_the_authorised_ride_inside_a_request():
+    import main as main_mod
+    mine, other = _guest_trip(), _guest_trip()
+    token = main_mod._AGENT_ALLOWED_RIDE.set(mine["rideCode"])
+    try:
+        # A prompt-injected model asking about someone else's ride gets MY ride.
+        out = main_mod.agent_get_ride_status(ride_code=other["rideCode"])
+        assert mine["rideCode"] in out and other["rideCode"] not in out
+    finally:
+        main_mod._AGENT_ALLOWED_RIDE.reset(token)
+    token = main_mod._AGENT_ALLOWED_RIDE.set("")
+    try:
+        assert "No active ride" in main_mod.agent_get_ride_status(ride_code=other["rideCode"])
+    finally:
+        main_mod._AGENT_ALLOWED_RIDE.reset(token)
+
+
+def test_wrong_admin_keys_get_throttled():
+    codes = [client.get("/api/admin/stats", headers={"X-Admin-Key": f"guess-{i}"}).status_code for i in range(25)]
+    assert codes[0] == 401 and codes[-1] == 429
+
+
+# ===========================================================================
+# 💳 PAYMENT GATEWAY (Razorpay) — provider calls are mocked, signatures are real
+# ===========================================================================
+import hashlib
+import hmac as _hmac
+
+RZP_SECRET = "test_key_secret_123"
+RZP_WEBHOOK_SECRET = "whsec_test_456"
+
+
+def _rzp_sig(order_id, payment_id, secret=RZP_SECRET):
+    return _hmac.new(secret.encode(), f"{order_id}|{payment_id}".encode(), hashlib.sha256).hexdigest()
+
+
+@pytest.fixture
+def razorpay(monkeypatch):
+    import main as main_mod
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_test_abc123")
+    monkeypatch.setenv("RAZORPAY_KEY_SECRET", RZP_SECRET)
+    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", RZP_WEBHOOK_SECRET)
+    calls = []
+
+    def fake(path, body):
+        calls.append((path, body))
+        return {"id": f"order_TEST{len(calls)}", "amount": body["amount"], "currency": body["currency"]}
+
+    monkeypatch.setattr(main_mod, "_razorpay_request", fake)
+    return calls
+
+
+def _tok(trip):
+    return {"X-Trip-Token": trip["accessToken"]}
+
+
+def test_payments_report_disabled_and_refuse_without_keys():
+    assert client.get("/api/payments/config").json() == {
+        "enabled": False, "keyId": None, "currency": "INR", "provider": "razorpay"}
+    trip = _guest_trip()
+    res = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip))
+    assert res.status_code == 503
+
+
+def test_payment_config_exposes_only_the_public_key_id(razorpay):
+    cfg = client.get("/api/payments/config").json()
+    assert cfg["enabled"] is True and cfg["keyId"] == "rzp_test_abc123"
+    assert RZP_SECRET not in str(cfg)
+
+
+def test_order_amount_comes_from_server_fare_never_the_client(razorpay):
+    trip = _guest_trip(fare=1)  # attacker-supplied ₹1 fare is ignored at booking...
+    res = client.post("/api/payments/create-order",
+                      json={"tripId": trip["id"], "amount": 100}, headers=_tok(trip))  # ...and here
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["amount"] == int(round(trip["fare"] * 100)) and body["amount"] > 100
+    assert razorpay[0][0] == "/orders" and razorpay[0][1]["amount"] == body["amount"]
+    assert body["keyId"] == "rzp_test_abc123" and body["currency"] == "INR"
+    assert RZP_SECRET not in res.text
+
+
+def test_guest_can_pay_but_strangers_cannot(razorpay):
+    trip = _guest_trip()
+    url = "/api/payments/create-order"
+    assert client.post(url, json={"tripId": trip["id"]}).status_code in (401, 403)
+    assert client.post(url, json={"tripId": trip["id"]}, headers={"X-Trip-Token": "nope"}).status_code in (401, 403)
+    stranger = _signup()
+    assert client.post(url, json={"tripId": trip["id"]},
+                       headers={"Authorization": f"Bearer {stranger['token']}"}).status_code in (401, 403)
+    assert client.post(url, json={"tripId": trip["id"]}, headers=_tok(trip)).status_code == 200
+    assert client.post(url, json={"tripId": 99999}, headers=_tok(trip)).status_code == 404
+
+
+def test_logged_in_owner_can_pay_without_a_ride_token(razorpay):
+    user = _signup()
+    auth = {"Authorization": f"Bearer {user['token']}"}
+    trip = client.post("/api/trips", json={"pickupLocation": "A", "dropoffLocation": "B", "distanceKm": 6},
+                       headers=auth).json()
+    assert client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=auth).status_code == 200
+
+
+def test_create_order_is_idempotent(razorpay):
+    trip = _guest_trip()
+    first = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    again = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    assert first["orderId"] == again["orderId"] and len(razorpay) == 1
+
+
+def test_verified_payment_marks_ride_paid_and_blocks_double_payment(razorpay):
+    trip = _guest_trip()
+    order = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    pay_id = "pay_ABC123"
+    ok = client.post("/api/payments/verify", headers=_tok(trip), json={
+        "tripId": trip["id"], "razorpay_order_id": order["orderId"], "razorpay_payment_id": pay_id,
+        "razorpay_signature": _rzp_sig(order["orderId"], pay_id)})
+    assert ok.status_code == 200 and ok.json()["status"] == "PAID"
+    stored = next(t for t in TRIPS if t["id"] == trip["id"])
+    assert stored["paymentStatus"] == "PAID" and stored["amountPaid"] == pytest.approx(trip["fare"])
+    # Verifying again is harmless, paying again is refused.
+    assert client.post("/api/payments/verify", headers=_tok(trip), json={
+        "tripId": trip["id"], "razorpay_order_id": order["orderId"], "razorpay_payment_id": pay_id,
+        "razorpay_signature": _rzp_sig(order["orderId"], pay_id)}).status_code == 200
+    assert client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).status_code == 409
+
+
+def test_forged_signature_never_marks_a_ride_paid(razorpay):
+    trip = _guest_trip()
+    order = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    bad = client.post("/api/payments/verify", headers=_tok(trip), json={
+        "tripId": trip["id"], "razorpay_order_id": order["orderId"], "razorpay_payment_id": "pay_X",
+        "razorpay_signature": _rzp_sig(order["orderId"], "pay_X", secret="attacker-guess")})
+    assert bad.status_code == 400
+    assert next(t for t in TRIPS if t["id"] == trip["id"])["paymentStatus"] == "UNPAID"
+
+
+def test_order_of_another_ride_cannot_be_used_to_pay_this_ride(razorpay):
+    a, b = _guest_trip(), _guest_trip()
+    order_b = client.post("/api/payments/create-order", json={"tripId": b["id"]}, headers=_tok(b)).json()
+    res = client.post("/api/payments/verify", headers=_tok(a), json={
+        "tripId": a["id"], "razorpay_order_id": order_b["orderId"], "razorpay_payment_id": "pay_Z",
+        "razorpay_signature": _rzp_sig(order_b["orderId"], "pay_Z")})
+    assert res.status_code == 404
+    assert next(t for t in TRIPS if t["id"] == a["id"])["paymentStatus"] == "UNPAID"
+
+
+def test_cancelled_ride_cannot_be_paid(razorpay):
+    trip = _guest_trip()
+    client.post(f"/api/trips/{trip['id']}/status", json={"status": "CANCELLED"}, headers=_tok(trip))
+    assert client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).status_code == 400
+
+
+def _webhook(event, secret=RZP_WEBHOOK_SECRET, signature=None):
+    import json as _json
+    raw = _json.dumps(event).encode()
+    sig = signature if signature is not None else _hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return client.post("/api/payments/webhook", content=raw,
+                       headers={"X-Razorpay-Signature": sig, "Content-Type": "application/json"})
+
+
+def _captured(order, amount=None, pay_id="pay_WH1"):
+    return {"event": "payment.captured", "payload": {"payment": {"entity": {
+        "id": pay_id, "order_id": order["orderId"], "amount": amount if amount is not None else order["amount"],
+        "status": "captured", "method": "upi"}}}}
+
+
+def test_webhook_marks_paid_even_if_the_browser_never_verified(razorpay):
+    trip = _guest_trip()
+    order = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    assert _webhook(_captured(order)).status_code == 200
+    stored = next(t for t in TRIPS if t["id"] == trip["id"])
+    assert stored["paymentStatus"] == "PAID" and stored["payments"][0]["method"] == "upi"
+    assert _webhook(_captured(order)).status_code == 200  # replay is harmless
+
+
+def test_webhook_rejects_bad_signature_and_wrong_amount(razorpay):
+    trip = _guest_trip()
+    order = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    assert _webhook(_captured(order), signature="deadbeef").status_code == 400
+    assert _webhook(_captured(order), secret="wrong-secret").status_code == 400
+    assert _webhook(_captured(order, amount=100)).status_code == 200  # signed but underpaid
+    assert next(t for t in TRIPS if t["id"] == trip["id"])["paymentStatus"] == "UNPAID"
+
+
+def test_webhook_needs_a_configured_secret(monkeypatch):
+    monkeypatch.delenv("RAZORPAY_WEBHOOK_SECRET", raising=False)
+    assert client.post("/api/payments/webhook", content=b"{}",
+                       headers={"X-Razorpay-Signature": "x"}).status_code == 503
+
+
+def test_admin_payments_report_requires_admin_and_totals(razorpay):
+    trip = _guest_trip()
+    order = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    _webhook(_captured(order))
+    assert client.get("/api/admin/payments").status_code == 401
+    rep = client.get("/api/admin/payments", headers={"X-Admin-Key": ADMIN_KEY}).json()
+    assert rep["collectedInr"] == pytest.approx(trip["fare"]) and rep["payments"][0]["status"] == "PAID"
+    assert client.get("/api/admin/stats", headers={"X-Admin-Key": ADMIN_KEY}).json()["paymentsCollectedInr"] == pytest.approx(trip["fare"])
+
+
+def test_razorpay_http_client_sends_basic_auth_json_and_fails_safely(monkeypatch):
+    """Exercises the REAL _razorpay_request against a local fake Razorpay."""
+    import base64, json as _json, threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import main as main_mod
+
+    seen = {}
+
+    class Fake(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen["path"] = self.path
+            seen["auth"] = self.headers.get("Authorization")
+            seen["body"] = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            code = 400 if seen["body"].get("amount") == 1 else 200
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(_json.dumps({"id": "order_LIVE1", "amount": seen["body"]["amount"]}).encode())
+
+        def log_message(self, *a):  # keep test output clean
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_test_id")
+        monkeypatch.setenv("RAZORPAY_KEY_SECRET", "rzp_secret")
+        monkeypatch.setattr(main_mod, "RAZORPAY_API_BASE", f"http://127.0.0.1:{server.server_port}/v1")
+        out = main_mod._razorpay_request("/orders", {"amount": 16500, "currency": "INR"})
+        assert out["id"] == "order_LIVE1" and seen["path"] == "/v1/orders"
+        assert seen["auth"] == "Basic " + base64.b64encode(b"rzp_test_id:rzp_secret").decode()
+        assert seen["body"] == {"amount": 16500, "currency": "INR"}
+        # Provider rejection -> a clean 502 for the rider, never a stack trace or leaked secret.
+        with pytest.raises(main_mod.HTTPException) as exc:
+            main_mod._razorpay_request("/orders", {"amount": 1, "currency": "INR"})
+        assert exc.value.status_code == 502 and "rzp_secret" not in str(exc.value.detail)
+    finally:
+        server.shutdown()
+
+
+# ===========================================================================
+# 🔎 Fixes from the independent review
+# ===========================================================================
+def test_user_trips_never_leak_a_guests_ride_by_matching_the_name():
+    guest = _guest_trip(riderName="Victim Vee")
+    imposter = client.post("/api/auth/signup", json={
+        "name": "Victim Vee", "email": "imposter@example.com", "phone": "+91 90000 11111",
+        "password": "supersecure123"}).json()
+    rows = client.get(f"/api/users/{imposter['id']}/trips",
+                      headers={"Authorization": f"Bearer {imposter['token']}"}).json()
+    assert all(r["id"] != guest["id"] for r in rows)
+    assert all("accessToken" not in r for r in rows)
+
+
+def test_surge_pricing_uses_server_time_not_a_client_chosen_time():
+    import main as main_mod
+    a = _guest_trip(bookingTime="2030-01-01T03:00:00+05:30")
+    b = _guest_trip()
+    assert a["surgeMultiplier"] == b["surgeMultiplier"] and a["fare"] == b["fare"]
+
+
+def test_unverified_sos_alerts_admins_but_does_not_change_the_ride():
+    trip = _guest_trip()
+    client.put(f"/api/trips/{trip['id']}/sos")
+    stored = next(t for t in TRIPS if t["id"] == trip["id"])
+    assert stored["status"] == "DRIVER_ASSIGNED"
+    assert EMERGENCIES[-1]["unverified"] is True and EMERGENCIES[-1]["contacts"] == []
+    client.put(f"/api/trips/{trip['id']}/sos", headers={"X-Trip-Token": trip["accessToken"]})
+    assert next(t for t in TRIPS if t["id"] == trip["id"])["status"] == "DANGER"
+
+
+def test_paid_ride_cannot_be_cancelled(razorpay):
+    trip = _guest_trip()
+    order = client.post("/api/payments/create-order", json={"tripId": trip["id"]}, headers=_tok(trip)).json()
+    _webhook(_captured(order))
+    res = client.post(f"/api/trips/{trip['id']}/status", json={"status": "CANCELLED"}, headers=_tok(trip))
+    assert res.status_code == 409
+
+
+def test_driver_alert_endpoints_need_ride_access():
+    trip = _guest_trip()
+    url = f"/api/trips/{trip['id']}/driver-alert"
+    assert client.post(url, json={"reason": "Suspicious bag"}).status_code in (401, 403)
+    assert client.post(url, json={"reason": "Suspicious bag"}, headers=_tok(trip)).status_code == 200
+
+
+def test_admin_key_guessing_is_throttled_on_every_endpoint_that_checks_it():
+    for i in range(25):
+        client.get("/api/trips", headers={"X-Admin-Key": f"guess-{i}"})
+    # Even the CORRECT key is refused while this client is locked out.
+    assert client.get("/api/admin/stats", headers={"X-Admin-Key": ADMIN_KEY}).status_code == 429

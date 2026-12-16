@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { LifeBuoy, X, MessageCircle, Send, FileWarning, ChevronDown, Mail } from 'lucide-react';
-import { API_BASE } from './api';
+import { API_BASE, authHeaders, tripHeaders } from './api';
 import { T, LANGS, getAiLang, setSiteLanguage } from './i18n';
 
 export const SUPPORT_EMAIL = 'support@smartsecurityaicab.com';
@@ -43,10 +43,14 @@ export function AssistantChat({ initialHeight = 'h-[380px]' }) {
     setMessages((m) => [...m, { role: 'user', text: q }]);
     setBusy(true);
     try {
+      // Tell the agent which ride we mean AND prove it is ours (ride codes are
+      // sequential, so the code alone no longer unlocks anything server-side).
+      let lastRide = null;
+      try { lastRide = JSON.parse(localStorage.getItem('smartcab_last_ride') || 'null'); } catch (e) { /* noop */ }
       const res = await fetch(`${API_BASE}/api/agent`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: q, language: lang }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders(), ...tripHeaders(lastRide?.bookingId) },
+        body: JSON.stringify({ message: q, language: lang, rideCode: lastRide?.rideCode || '' }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.detail || 'assistant error');

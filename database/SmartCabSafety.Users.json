@@ -6,7 +6,7 @@
   "Full_Name": "Rahul Sharma",
   "Email": "rahul.sharma@email.com",
   "Phone": "9876543210",
-  "Password": "Rahul@123",
+  "Password": "REDACTED",
   "Address": "Ahmedabad, Gujarat"
 },
 {
@@ -17,7 +17,7 @@
   "Full_Name": "Priya Patel",
   "Email": "priya.patel@email.com",
   "Phone": "9876543211",
-  "Password": "Priya@123",
+  "Password": "REDACTED",
   "Address": "Surat, Gujarat"
 },
 {
@@ -28,7 +28,7 @@
   "Full_Name": "Amit Kumar",
   "Email": "amit.kumar@email.com",
   "Phone": "9876543212",
-  "Password": "Amit@123",
+  "Password": "REDACTED",
   "Address": "Vadodara, Gujarat"
 },
 {
@@ -39,7 +39,7 @@
   "Full_Name": "Neha Singh",
   "Email": "neha.singh@email.com",
   "Phone": "9876543213",
-  "Password": "Neha@123",
+  "Password": "REDACTED",
   "Address": "Rajkot, Gujarat"
 },
 {
@@ -50,7 +50,7 @@
   "Full_Name": "Karan Mehta",
   "Email": "karan.mehta@email.com",
   "Phone": "9876543214",
-  "Password": "Karan@123",
+  "Password": "REDACTED",
   "Address": "Gandhinagar, Gujarat"
 },
 {
@@ -61,7 +61,7 @@
   "Full_Name": "Sneha Joshi",
   "Email": "sneha.joshi@email.com",
   "Phone": "9876543215",
-  "Password": "Sneha@123",
+  "Password": "REDACTED",
   "Address": "Bhavnagar, Gujarat"
 },
 {
@@ -72,7 +72,7 @@
   "Full_Name": "Vikas Shah",
   "Email": "vikas.shah@email.com",
   "Phone": "9876543216",
-  "Password": "Vikas@123",
+  "Password": "REDACTED",
   "Address": "Jamnagar, Gujarat"
 },
 {
@@ -83,7 +83,7 @@
   "Full_Name": "Pooja Desai",
   "Email": "pooja.desai@email.com",
   "Phone": "9876543217",
-  "Password": "Pooja@123",
+  "Password": "REDACTED",
   "Address": "Anand, Gujarat"
 },
 {
@@ -94,7 +94,7 @@
   "Full_Name": "Rohan Trivedi",
   "Email": "rohan.trivedi@email.com",
   "Phone": "9876543218",
-  "Password": "Rohan@123",
+  "Password": "REDACTED",
   "Address": "Mehsana, Gujarat"
 },
 {
@@ -105,6 +105,6 @@
   "Full_Name": "Anjali Verma",
   "Email": "anjali.verma@email.com",
   "Phone": "9876543219",
-  "Password": "Anjali@123",
+  "Password": "REDACTED",
   "Address": "Junagadh, Gujarat"
 }]
