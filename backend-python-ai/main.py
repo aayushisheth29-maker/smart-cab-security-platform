@@ -52,6 +52,7 @@ import math
 import hashlib
 import hmac
 import base64
+import re
 import secrets
 import threading
 
@@ -67,15 +68,59 @@ log = logging.getLogger("smartcab")
 #   SMARTCAB_EVIDENCE_KEY    -> key required to upload video evidence
 #   SMARTCAB_CORS_ORIGINS    -> comma-separated allowed origins (frontend URL)
 # ---------------------------------------------------------------------------
-SMARTCAB_SECRET_KEY = os.environ.get("SMARTCAB_SECRET_KEY", "dev-only-secret-change-me")
-SMARTCAB_ADMIN_KEY = os.environ.get("SMARTCAB_ADMIN_KEY", "smartcab-admin-dev-key")
-SMARTCAB_EVIDENCE_KEY = os.environ.get("SMARTCAB_EVIDENCE_KEY", "sk_test_smartcab_vault_9982")
 SMARTCAB_DEBUG = os.environ.get("SMARTCAB_DEBUG", "").lower() in ("1", "true", "yes")
 
-if SMARTCAB_SECRET_KEY == "dev-only-secret-change-me":
-    log.warning("🔐 SMARTCAB_SECRET_KEY is using the DEV default. Set it in production.")
-if SMARTCAB_ADMIN_KEY == "smartcab-admin-dev-key":
-    log.warning("🔐 SMARTCAB_ADMIN_KEY is using the DEV default. Set it in production.")
+# Publicly-known development values. They are ONLY honoured when
+# SMARTCAB_DEBUG=true — in any other mode a missing secret FAILS CLOSED
+# instead of silently falling back to a value anyone can read on GitHub.
+_DEV_SECRET_KEY = "dev-only-secret-change-me"
+_DEV_ADMIN_KEY = "smartcab-admin-dev-key"
+_DEV_EVIDENCE_KEY = "sk_test_smartcab_vault_9982"
+
+
+def _configured_admin_key() -> str:
+    """The bootstrap admin key from the environment ('' = admin disabled).
+    Read at call time so a key set/rotated in the host dashboard takes effect."""
+    value = os.environ.get("SMARTCAB_ADMIN_KEY", "")
+    if value:
+        return value
+    return _DEV_ADMIN_KEY if SMARTCAB_DEBUG else ""
+
+
+def _configured_evidence_key() -> str:
+    value = os.environ.get("SMARTCAB_EVIDENCE_KEY", "")
+    if value:
+        return value
+    return _DEV_EVIDENCE_KEY if SMARTCAB_DEBUG else ""
+
+
+SMARTCAB_SECRET_KEY = os.environ.get("SMARTCAB_SECRET_KEY", "")
+if not SMARTCAB_SECRET_KEY:
+    if SMARTCAB_DEBUG:
+        SMARTCAB_SECRET_KEY = _DEV_SECRET_KEY
+        log.warning("🔐 SMARTCAB_SECRET_KEY not set — using the DEV secret (debug mode only).")
+    else:
+        # Random per-process secret: auth tokens stay unforgeable, they just
+        # stop working after a restart until SMARTCAB_SECRET_KEY is set.
+        SMARTCAB_SECRET_KEY = secrets.token_urlsafe(48)
+        log.error("🔐 SMARTCAB_SECRET_KEY is not set — using a random one-off secret. "
+                  "Logins will be invalidated on every restart. Set it in your host's environment.")
+elif SMARTCAB_SECRET_KEY == _DEV_SECRET_KEY and not SMARTCAB_DEBUG:
+    log.error("🔐 SMARTCAB_SECRET_KEY is set to the publicly known dev value — anyone can forge login tokens!")
+
+if not _configured_admin_key():
+    log.error("🔐 SMARTCAB_ADMIN_KEY is not set — the admin dashboard is DISABLED until you set it.")
+elif os.environ.get("SMARTCAB_ADMIN_KEY") == _DEV_ADMIN_KEY and not SMARTCAB_DEBUG:
+    log.error("🔐 SMARTCAB_ADMIN_KEY is the publicly known dev value — change it immediately!")
+if not _configured_evidence_key():
+    log.warning("🔐 SMARTCAB_EVIDENCE_KEY is not set — /api/video/upload-evidence is DISABLED.")
+
+# Behind Render/Heroku-style proxies every request arrives from the proxy's
+# IP, so rate limits must key on the forwarded client IP instead. Only trust
+# X-Forwarded-For when explicitly told to (or when running on Render).
+TRUST_PROXY = os.environ.get(
+    "SMARTCAB_TRUST_PROXY", "true" if os.environ.get("RENDER") else "false"
+).lower() in ("1", "true", "yes")
 
 PBKDF2_ITERATIONS = 210_000
 
@@ -166,8 +211,139 @@ def require_own_user(request: Request, user_id: int) -> None:
 def require_admin(request: Request) -> None:
     """FastAPI dependency: admin endpoints require the X-Admin-Key header."""
     provided = request.headers.get("x-admin-key", "")
+    if provided and _admin_guessing_blocked(request):
+        raise HTTPException(status_code=429, detail="Too many invalid admin keys. Try again in a few minutes.")
     if not provided or not _admin_key_matches(provided):
+        # Count only FAILED attempts so a wrong-key guesser gets throttled.
+        if provided:
+            rate_limited(f"admin-fail:{client_key(request)}", limit=20, window_seconds=300)
         raise HTTPException(status_code=401, detail="Invalid or missing admin key.")
+
+
+def _admin_guessing_blocked(request: Request) -> bool:
+    """True once this client has made too many WRONG admin-key attempts (read-only check)."""
+    key = f"admin-fail:{client_key(request)}"
+    now = time.time()
+    with _RATE_LOCK:
+        return len([t for t in _RATE_BUCKETS.get(key, []) if now - t < 300]) >= 20
+
+
+def is_admin_request(request: Optional[Request]) -> bool:
+    """True when the request carries a valid X-Admin-Key (non-raising)."""
+    if request is None:
+        return False
+    provided = request.headers.get("x-admin-key", "")
+    if not provided or _admin_guessing_blocked(request):
+        return False
+    if _admin_key_matches(provided):
+        return True
+    rate_limited(f"admin-fail:{client_key(request)}", limit=20, window_seconds=300)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 🎫 TRIP ACCESS CONTROL
+# Every trip gets a random `accessToken` when it is created (returned once to
+# the booker). Ride IDs and trip IDs are sequential and guessable, so they are
+# NEVER enough on their own to read or change a ride:
+#   * the logged-in owner (Bearer token), or
+#   * anyone holding the trip's access token (X-Trip-Token header — this is
+#     how guest bookings keep working without an account), or
+#   * an admin (X-Admin-Key)
+# may act on a trip.
+# ---------------------------------------------------------------------------
+def _trip_token_ok(request: Optional[Request], trip: Dict[str, Any]) -> bool:
+    if request is None:
+        return False
+    supplied = request.headers.get("x-trip-token", "")
+    expected = trip.get("accessToken") or ""
+    return bool(supplied) and bool(expected) and secrets.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+def caller_can_access_trip(request: Optional[Request], trip: Dict[str, Any]) -> bool:
+    """Non-raising ownership check used where a request may proceed with
+    reduced data (e.g. SOS must still work when authentication is missing)."""
+    if request is None:
+        return False
+    if is_admin_request(request) or _trip_token_ok(request, trip):
+        return True
+    owner = trip.get("userId")
+    if owner:
+        user = get_auth_user(request)
+        return bool(user) and int(user.get("id", -1)) == int(owner)
+    return False
+
+
+def authorize_trip(request: Optional[Request], trip: Dict[str, Any], allow_ownerless: bool = False) -> None:
+    """Raise 401/403 unless the caller may act on this trip.
+
+    `request=None` is an internal call that an admin dependency already
+    authorised. `allow_ownerless=True` keeps legacy guest flows (no account,
+    no token) working for the few low-risk actions that need it."""
+    if request is None or caller_can_access_trip(request, trip):
+        return
+    if trip.get("userId"):
+        if get_auth_user(request) is None:
+            raise HTTPException(status_code=401, detail="Authentication required — please log in.")
+        raise HTTPException(status_code=403, detail="You can only access your own rides.")
+    if allow_ownerless:
+        return
+    raise HTTPException(status_code=403, detail="This ride's access token is required.")
+
+
+def public_trip_view(trip: Dict[str, Any]) -> Dict[str, Any]:
+    """Minimal, non-sensitive view of a trip for callers who are not entitled
+    to the full record."""
+    return {"id": trip.get("id"), "rideCode": trip.get("rideCode"), "status": trip.get("status")}
+
+
+# ---------------------------------------------------------------------------
+# 🔗 SHARE-LINK IDs double as the secret protecting a rider's live location and
+# camera feed, and they end up inside filesystem paths (video chunks). Always
+# validate them: lookups accept any short safe token, but NEW links must carry
+# enough randomness (>= 24 chars) to be unguessable.
+# ---------------------------------------------------------------------------
+_LINK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_NEW_LINK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
+
+
+def valid_link_id(link_id: Optional[str]) -> str:
+    if not link_id or not _LINK_ID_RE.match(link_id):
+        raise HTTPException(status_code=400, detail="Invalid link id.")
+    return link_id
+
+
+def new_link_id(requested: Optional[str] = None) -> str:
+    """Use the client's ID only if it is long/random enough, else mint one."""
+    if requested:
+        if not _NEW_LINK_ID_RE.match(requested):
+            raise HTTPException(status_code=400, detail="Invalid link id (must be 24-64 letters, digits, - or _).")
+        return requested
+    return f"RIDE_{secrets.token_urlsafe(16)}"
+
+
+def public_driver_view(driver: Dict[str, Any]) -> Dict[str, Any]:
+    """Public driver card: no phone number, no driving-licence number."""
+    return {k: driver.get(k) for k in ("id", "name", "rating", "plate", "carModel")}
+
+
+def clean_text(value: Any, max_len: int = 200) -> str:
+    """Trim + bound free text coming from clients."""
+    return str(value if value is not None else "").strip()[:max_len]
+
+
+def parse_coords(lat: Any, lng: Any) -> Optional[Dict[str, float]]:
+    """Validate a GPS pair. Returns None when absent; 400 when malformed."""
+    if lat is None or lng is None:
+        return None
+    try:
+        la, ln = float(lat), float(lng)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="lat/lng must be numbers.")
+    if not (math.isfinite(la) and math.isfinite(ln)) or not (-90 <= la <= 90) or not (-180 <= ln <= 180):
+        raise HTTPException(status_code=400, detail="lat/lng out of range.")
+    return {"lat": la, "lng": ln}
 
 
 # ---------------------------------------------------------------------------
@@ -211,8 +387,13 @@ def _admin_key_matches(provided: str) -> bool:
             return secrets.compare_digest(dk.hex(), creds["hash"])
         except Exception:
             return False
-    default = os.environ.get("SMARTCAB_ADMIN_KEY", "smartcab-admin-dev-key")
-    return bool(provided) and secrets.compare_digest(provided, default)
+    # No rotated credential on disk -> fall back to the key from the
+    # environment. If none is configured (and we're not in debug mode) the
+    # admin API stays locked: there is no default key to guess.
+    configured = _configured_admin_key()
+    if not configured or not provided:
+        return False
+    return secrets.compare_digest(provided.encode("utf-8"), configured.encode("utf-8"))
 
 
 def _save_admin_credentials(new_key: str) -> None:
@@ -255,9 +436,17 @@ _RATE_BUCKETS: Dict[str, List[float]] = {}
 _RATE_LOCK = threading.Lock()
 
 
+_RATE_PRUNE_AT = 5000  # prune stale buckets once the table gets this large
+
+
 def rate_limited(key: str, limit: int = 10, window_seconds: int = 60) -> bool:
     now = time.time()
     with _RATE_LOCK:
+        if len(_RATE_BUCKETS) > _RATE_PRUNE_AT:
+            # Drop buckets whose newest hit is over an hour old so the table
+            # can't be grown without bound by someone rotating keys.
+            for k in [k for k, v in _RATE_BUCKETS.items() if not v or now - v[-1] > 3600]:
+                _RATE_BUCKETS.pop(k, None)
         bucket = [t for t in _RATE_BUCKETS.get(key, []) if now - t < window_seconds]
         if len(bucket) >= limit:
             _RATE_BUCKETS[key] = bucket
@@ -268,6 +457,16 @@ def rate_limited(key: str, limit: int = 10, window_seconds: int = 60) -> bool:
 
 
 def client_key(request: Request) -> str:
+    """Best-effort client identity for rate limiting.
+
+    Behind a trusted proxy (Render) the real client is the LAST entry the
+    proxy appended to X-Forwarded-For — earlier entries are client-supplied
+    and spoofable, so they are ignored."""
+    if TRUST_PROXY:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            return parts[-1][:64]
     return request.client.host if request.client else "unknown"
 
 # ---------------------------------------------------------------------------
@@ -529,7 +728,7 @@ def _save_share_links_to_disk() -> None:
 # Live video chunk persistence (Live Guard stream)
 # ---------------------------------------------------------------------------
 MAX_VIDEO_CHUNKS = 30
-MAX_CHUNK_BYTES = 10 * 1024 * 1024  # 10 MB sanity cap per 3-5s webm chunk
+MAX_CHUNK_BYTES = 6 * 1024 * 1024  # 6 MB sanity cap per 3-5s webm chunk
 
 
 def _video_link_dir(link_id: str) -> str:
@@ -605,6 +804,7 @@ def _load_video_bucket_from_disk(link_id: str) -> List[Dict[str, Any]]:
 def _get_video_bucket(link_id: str) -> List[Dict[str, Any]]:
     """Return the chunk list for a link, hydrating from disk when the
     in-memory cache is empty (fresh process after a Render restart)."""
+    valid_link_id(link_id)  # blocks "..", slashes etc. (path traversal)
     bucket = VIDEO_CHUNKS.get(link_id)
     if bucket is None:
         bucket = _load_video_bucket_from_disk(link_id)
@@ -1325,16 +1525,12 @@ def home():
 
 @app.get("/api/health")
 def health():
+    # Public probe (used by Render + the keep-alive workflow): deliberately
+    # minimal — no server paths, record counts or admin-key state.
     return {
-        "version": "3.2.0",
-        "keyResetFlag": os.environ.get("SMARTCAB_ADMIN_KEY_RESET", "").lower() in ("1", "true", "yes"),
-        "keyHashActive": bool(_admin_credentials.get("hash")),
+        "version": "3.3.0",
         "status": "ok",
         "database": "connected" if db_enabled else "in-memory",
-        "share_links_count": len(SHARE_LINKS),
-        "trips_count": len(TRIPS),
-        "drivers_count": len(DRIVERS),
-        "persist_dir": PERSIST_DIR,
         "ts": _now_iso(),
     }
 
@@ -1449,23 +1645,25 @@ def admin_seed():
 # ---------------------------------------------------------------------------
 # Drivers
 # ---------------------------------------------------------------------------
+# These are PUBLIC endpoints, so they only expose the driver card (name,
+# rating, plate, car) — never phone numbers or driving-licence numbers.
 @app.get("/api/drivers")
 def list_drivers():
-    return DRIVERS
+    return [public_driver_view(d) for d in DRIVERS]
 
 
 @app.get("/api/drivers/random")
 def random_driver():
     if not DRIVERS:
         seed_samples(force=True)
-    return random.choice(DRIVERS)
+    return public_driver_view(random.choice(DRIVERS))
 
 
 @app.get("/api/drivers/{driver_id}")
 def get_driver(driver_id: int):
     for d in DRIVERS:
         if d.get("id") == driver_id:
-            return d
+            return public_driver_view(d)
     raise HTTPException(status_code=404, detail="driver not found")
 
 
@@ -1535,6 +1733,9 @@ def apply_driver(payload: DriverApplicationCreate, request: Request):
         },
         "status": "PENDING",
         "createdAt": _now_iso(),
+        # Secret returned ONLY to the applicant: required to upload documents
+        # (application ids are sequential, so the id alone must never be enough).
+        "uploadToken": secrets.token_urlsafe(24),
     }
     DRIVER_APPLICATIONS.append(application)
     _persist_core_data("applications")
@@ -1552,13 +1753,32 @@ def apply_driver(payload: DriverApplicationCreate, request: Request):
 
 
 @app.get("/api/drivers/application/{reference}")
-def get_driver_application(reference: str):
-    """Public status lookup by reference (e.g. DRV-2026-000004)."""
+def get_driver_application(reference: str, request: Request):
+    """Public status lookup by reference (e.g. DRV-2026-000004).
+
+    References are sequential, so this only returns what an applicant needs
+    to see — never phone, email, licence / police numbers, file paths or the
+    upload token."""
+    if rate_limited(f"driver-lookup:{client_key(request)}", limit=30, window_seconds=60):
+        raise HTTPException(status_code=429, detail="Too many lookups. Please wait a minute.")
     app = next((a for a in DRIVER_APPLICATIONS if (a.get("reference") or "").upper() == reference.upper()), None)
     if not app:
         raise HTTPException(status_code=404, detail="Application not found.")
-    # Never return the driving licence back to the public lookup.
-    safe = {k: v for k, v in app.items() if k != "licenseNumber"}
+    safe = {
+        "reference": app.get("reference"),
+        "status": app.get("status"),
+        "city": app.get("city"),
+        "vehicleType": app.get("vehicleType"),
+        "createdAt": app.get("createdAt"),
+        "approvedAt": app.get("approvedAt"),
+        "rejectedAt": app.get("rejectedAt"),
+        "backgroundCheck": {"status": (app.get("backgroundCheck") or {}).get("status", "PENDING")},
+        "documents": [
+            {"type": d.get("type"), "label": d.get("label"), "uploadedAt": d.get("uploadedAt"),
+             "check": {"status": (d.get("check") or {}).get("status")}}
+            for d in app.get("documents", [])
+        ],
+    }
     return {"status": "ok", "application": safe}
 
 
@@ -1639,11 +1859,21 @@ async def upload_driver_documents(
     licencePhoto: UploadFile = File(None),
     vehiclePhoto: UploadFile = File(None),
     policeCertificate: UploadFile = File(None),
+    uploadToken: str = Form(""),
     request: Request = None,
 ):
     """Driver uploads verification documents after applying. Files are stored
-    in a private vault (never served publicly) and reviewed by an admin."""
+    in a private vault (never served publicly) and reviewed by an admin.
+
+    Application ids are sequential, so the applicant must present the
+    `uploadToken` they received when applying (admins may also upload)."""
     app = _find_driver_application(app_id)
+    token = uploadToken or (request.headers.get("x-upload-token", "") if request is not None else "")
+    expected = app.get("uploadToken") or ""
+    token_ok = bool(token) and bool(expected) and secrets.compare_digest(
+        token.encode("utf-8"), expected.encode("utf-8"))
+    if not token_ok and not is_admin_request(request):
+        raise HTTPException(status_code=403, detail="Upload token missing or invalid for this application.")
     if app.get("status") in ("APPROVED", "REJECTED"):
         raise HTTPException(status_code=400, detail="Application already reviewed.")
 
@@ -1662,7 +1892,9 @@ async def upload_driver_documents(
         raise HTTPException(status_code=400, detail="Select at least one document to upload.")
     _persist_core_data("applications")
     log.info("🛡️ Driver %s uploaded %d document(s)", app["reference"], len(uploaded))
-    return {"status": "ok", "uploaded": uploaded, "documents": app["documents"]}
+    # Never echo server file paths or content hashes back to the client.
+    public_docs = [{k: v for k, v in d.items() if k not in ("path", "sha256")} for d in app["documents"]]
+    return {"status": "ok", "uploaded": uploaded, "documents": public_docs}
 
 
 @app.get("/api/admin/driver-applications/{app_id}/documents/{doc_id}", dependencies=[Depends(require_admin)])
@@ -1706,9 +1938,11 @@ def admin_update_background_check(app_id: int, payload: BackgroundCheckUpdate):
 # ---------------------------------------------------------------------------
 # Users
 # ---------------------------------------------------------------------------
-@app.get("/api/users")
+@app.get("/api/users", dependencies=[Depends(require_admin)])
 def list_users():
-    return USERS
+    """Admin only. This used to be public and returned every account
+    including password hashes — never return credential fields."""
+    return [{k: v for k, v in u.items() if k not in ("password", "passwordHash")} for u in USERS]
 
 
 # ---------------------------------------------------------------------------
@@ -1814,8 +2048,13 @@ def get_user_trips(user_id: int):
     if not user_trips:
         user = next((u for u in USERS if u.get("id") == user_id), None)
         if user:
-            user_trips = [t for t in TRIPS if t.get("riderName") == user.get("name")]
-    return sorted(user_trips, key=lambda t: t.get("createdAt", ""), reverse=True)
+            # Legacy/demo rides only: anything with an access token is a real
+            # guest booking and must NEVER be claimable by choosing the same name.
+            user_trips = [t for t in TRIPS
+                          if t.get("riderName") == user.get("name")
+                          and not t.get("userId") and not t.get("accessToken")]
+    return sorted((_strip_trip_secret(t) for t in user_trips),
+                  key=lambda t: t.get("createdAt", ""), reverse=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2064,22 +2303,38 @@ def pricing_estimate(payload: PricingEstimateRequest):
 # ---------------------------------------------------------------------------
 # Trips
 # ---------------------------------------------------------------------------
+def _strip_trip_secret(trip: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in trip.items() if k != "accessToken"}
+
+
+def _trips_visible_to(request: Request) -> List[Dict[str, Any]]:
+    """Admins see every ride, a logged-in rider sees only their own, everyone
+    else sees nothing (previously the full list incl. phone numbers was public)."""
+    if is_admin_request(request):
+        return list(TRIPS)
+    user = get_auth_user(request)
+    if user:
+        return [t for t in TRIPS if str(t.get("userId")) == str(user.get("id"))]
+    return []
+
+
 @app.get("/api/trips")
-def list_trips():
-    return TRIPS
+def list_trips(request: Request):
+    return [_strip_trip_secret(t) for t in _trips_visible_to(request)]
 
 
 # Alias so the Java/old frontend path also works
 @app.get("/api/bookings")
-def list_bookings_alias():
-    return TRIPS
+def list_bookings_alias(request: Request):
+    return [_strip_trip_secret(t) for t in _trips_visible_to(request)]
 
 
 @app.get("/api/trips/{trip_id}")
-def get_trip(trip_id: int):
+def get_trip(trip_id: int, request: Request):
     for t in TRIPS:
         if t.get("id") == trip_id:
-            return t
+            authorize_trip(request, t)  # owner, X-Trip-Token holder or admin
+            return _strip_trip_secret(t)
     raise HTTPException(status_code=404, detail="trip not found")
 
 
@@ -2094,6 +2349,24 @@ def create_trip(payload: TripCreate, request: Request):
     trip = payload.model_dump()
     trip["id"] = _next_id["trip"]
     trip["createdAt"] = _now_iso()
+
+    # 🔐 Never trust client-controlled text / lifecycle / pricing fields.
+    trip["riderName"] = clean_text(trip.get("riderName"), 80)
+    trip["riderPhone"] = clean_text(trip.get("riderPhone"), 30)
+    trip["pickupLocation"] = clean_text(trip.get("pickupLocation"), 200)
+    trip["dropoffLocation"] = clean_text(trip.get("dropoffLocation"), 200)
+    trip["status"] = "PENDING"  # the lifecycle always starts server-side
+    # Secret that proves ownership of a guest booking (returned once, here).
+    trip["accessToken"] = secrets.token_urlsafe(24)
+    try:
+        distance_km = float(trip.get("distanceKm") or 0)
+    except (TypeError, ValueError):
+        distance_km = 0.0
+    if not math.isfinite(distance_km) or not (0 < distance_km <= 2000):
+        raise HTTPException(status_code=400, detail="distanceKm must be between 0 and 2000.")
+    trip["distanceKm"] = round(distance_km, 2)
+    if trip.get("selectedCar") not in PRICING_TABLE:
+        trip["selectedCar"] = "SmartMini"
 
     # Attach the logged-in user when a valid token is supplied (guest
     # bookings are still allowed for the demo flow).
@@ -2113,29 +2386,17 @@ def create_trip(payload: TripCreate, request: Request):
     if raw_status in (None, "", "PENDING"):
         trip["status"] = "DRIVER_ASSIGNED"
 
-    # Re-compute the fare server-side if the frontend didn't provide one.
-    # This prevents the rider app from accidentally storing a hardcoded
-    # "232" or any other fake value — the backend is the source of truth.
-    if not trip.get("fare") or trip.get("fare") == 0:
-        when = _parse_booking_time(trip.get("bookingTime"))
-        estimate = _estimate_fare(
-            float(trip.get("distanceKm", 10.0)),
-            trip.get("selectedCar", "SmartMini"),
-            when,
-        )
-        trip["baseFare"] = estimate["baseFare"]
-        trip["distanceFare"] = estimate["distanceFare"]
-        trip["surgeMultiplier"] = estimate["surgeMultiplier"]
-        trip["fare"] = estimate["totalFare"]
-    else:
-        # Frontend already provided a fare — still ensure the breakdown
-        # fields are populated for the dashboard.
-        if not trip.get("baseFare"):
-            trip["baseFare"] = 0
-        if not trip.get("distanceFare"):
-            trip["distanceFare"] = 0
-        if not trip.get("surgeMultiplier"):
-            trip["surgeMultiplier"] = 1.0
+    # 💰 The server is the ONLY source of truth for the fare. Payments charge
+    # exactly this amount, so a client-supplied "fare" is ignored. A booking
+    # time in the past can't be used to dodge surge pricing either.
+    when = _now_local()  # never price from a client-chosen time (it could dodge surge)
+    estimate = _estimate_fare(trip["distanceKm"], trip["selectedCar"], when)
+    trip["baseFare"] = estimate["baseFare"]
+    trip["distanceFare"] = estimate["distanceFare"]
+    trip["surgeMultiplier"] = estimate["surgeMultiplier"]
+    trip["fare"] = estimate["totalFare"]
+    trip["paymentStatus"] = "UNPAID"
+    trip["payments"] = []
 
     TRIPS.append(trip)
     _next_id["trip"] += 1
@@ -2160,16 +2421,14 @@ def update_trip_status(trip_id: int, payload: TripStatusUpdate, request: Request
     if not trip:
         raise HTTPException(status_code=404, detail="trip not found")
 
-    # Anyone may update when no user is attached (demo/guest ride);
-    # otherwise the ride owner must be authenticated. Admin calls pass
-    # request=None and are already authorized by require_admin.
-    if trip.get("userId") and request is not None:
-        user = get_auth_user(request)
-        if not user or int(user.get("id", -1)) != int(trip["userId"]):
-            raise HTTPException(status_code=403, detail="Only the ride owner may update this ride.")
+    # Owner, X-Trip-Token holder or admin only. Admin calls pass
+    # request=None and are already authorised by require_admin.
+    authorize_trip(request, trip)
 
     new_status = (payload.status or "").strip().upper()
     current = trip.get("status", "REQUESTED")
+    if new_status == "CANCELLED" and trip.get("paymentStatus") == "PAID":
+        raise HTTPException(status_code=409, detail="This ride is already paid — please contact support for a refund instead of cancelling.")
     if new_status not in ALLOWED_TRANSITIONS:
         raise HTTPException(status_code=400, detail=f"Unknown status: {new_status}")
     if current == new_status:
@@ -2201,15 +2460,26 @@ def create_booking_alias(payload: TripCreate, request: Request):
 def trigger_sos(trip_id: int, request: Request):
     """SOS workflow: flags the trip DANGER, records the alert, date/time and
     the ride's saved emergency contacts so the Safety Center can show the
-    full alert state (ride ID, driver, vehicle, location, notification list)."""
+    full alert state (ride ID, driver, vehicle, location, notification list).
+
+    SOS deliberately works without a login (a rider in danger must never be
+    blocked by an expired session) — but callers who do not own the ride only
+    get a minimal acknowledgement, never the ride's private details."""
+    if rate_limited(f"sos:{client_key(request)}", limit=10, window_seconds=60):
+        raise HTTPException(status_code=429, detail="Too many SOS requests. If you are in danger, dial 112.")
     for t in TRIPS:
         if t.get("id") == trip_id:
-            t["status"] = "DANGER"
-            t["sosAt"] = _now_iso()
-            t.setdefault("statusHistory", []).append({"status": "DANGER", "at": t["sosAt"]})
+            entitled = caller_can_access_trip(request, t)
+            sos_at = _now_iso()
+            if entitled:
+                t["status"] = "DANGER"
+                t["sosAt"] = sos_at
+                t.setdefault("statusHistory", []).append({"status": "DANGER", "at": sos_at})
             contacts = t.get("emergencyContacts") or []
             user = get_auth_user(request)
-            if user:
+            if user and entitled:
+                # Only someone who already proves access may attach themselves
+                # (otherwise any account could claim a guest ride via SOS).
                 t["userId"] = t.get("userId") or user["id"]
                 if not contacts:
                     contacts = user.get("emergencyContacts", [])
@@ -2223,24 +2493,30 @@ def trigger_sos(trip_id: int, request: Request):
                 "carPlate": (t.get("driver") or {}).get("plate", ""),
                 "pickup": t.get("pickupLocation", ""),
                 "dropoff": t.get("dropoffLocation", ""),
-                "reason": "Manual SOS",
+                "reason": "Manual SOS" if entitled else "UNVERIFIED SOS (caller could not prove ownership)",
+                "unverified": not entitled,
                 "status": "ACTIVE",
-                "contacts": contacts,
-                "createdAt": t["sosAt"],
+                "contacts": contacts if entitled else [],
+                "createdAt": sos_at,
             }
             EMERGENCIES.append(rec)
             _next_id["emergency"] += 1
             _persist_core_data("all")
             log.warning("🚨 SOS for %s — emergency log %d created", t.get("rideCode"), rec["id"])
-            t["emergencyId"] = rec["id"]
+            if entitled:
+                t["emergencyId"] = rec["id"]
+            if not entitled:
+                return {"status": "SOS_RECORDED", "trip": public_trip_view(t),
+                        "emergency": {"id": rec["id"], "status": rec["status"]},
+                        "notice": "SOS recorded. In a real emergency, dial 112."}
             return {"trip": t, "emergency": rec}
     raise HTTPException(status_code=404, detail="trip not found")
 
 
 # Same alias for old JS code that may still hit /api/bookings/:id/sos
 @app.put("/api/bookings/{trip_id}/sos")
-def trigger_sos_alias(trip_id: int):
-    return trigger_sos(trip_id)
+def trigger_sos_alias(trip_id: int, request: Request):
+    return trigger_sos(trip_id, request)
 
 
 # ---------------------------------------------------------------------------
@@ -2248,7 +2524,7 @@ def trigger_sos_alias(trip_id: int):
 # ---------------------------------------------------------------------------
 @app.post("/api/location/share")
 def create_share_link(payload: ShareLinkCreate):
-    link_id = payload.linkId or f"RIDE_{uuid.uuid4().hex[:10]}"
+    link_id = new_link_id(payload.linkId)  # >=24 random chars or server-minted
 
     link = {
         "linkId": link_id,
@@ -2286,6 +2562,7 @@ def create_share_link(payload: ShareLinkCreate):
 
 @app.get("/api/location/track/{link_id}")
 def track_link(link_id: str):
+    valid_link_id(link_id)
     # Try in-memory first, then on-disk fallback (handles the case where
     # Render restarted and the link was wiped from memory but the JSON
     # file on disk still has it).
@@ -2351,6 +2628,7 @@ def track_link(link_id: str):
 
 @app.post("/api/location/track/{link_id}/ping")
 def ping_link(link_id: str, payload: PingUpdate):
+    valid_link_id(link_id)
     link = SHARE_LINKS.get(link_id)
     if not link:
         link = _load_single_link_from_disk(link_id)
@@ -2383,8 +2661,9 @@ def ping_link(link_id: str, payload: PingUpdate):
     if lng is None and payload.currentLocation:
         lng = payload.currentLocation.get("lng")
 
-    if lat is not None and lng is not None:
-        link["currentLocation"] = {"lat": float(lat), "lng": float(lng)}
+    coords = parse_coords(lat, lng)  # 400 on NaN / out-of-range instead of a 500
+    if coords:
+        link["currentLocation"] = coords
 
     # The rider app sends the latest pickup/dropoff names on every ping, so
     # the recipient's track page always shows the proper readable labels
@@ -2427,22 +2706,52 @@ EVIDENCE_VAULT_DIR = os.environ.get("EVIDENCE_DIR") or (
 os.makedirs(EVIDENCE_VAULT_DIR, exist_ok=True)
 
 
-@app.post("/api/evidence/upload")
-async def upload_evidence(file: UploadFile = File(...), bookingId: str = Form(""), linkId: str = Form("")):
-    # basename() strips any client-supplied path so a malicious filename
-    # like "../../etc/passwd" can't escape the vault directory.
-    raw_name = os.path.basename(file.filename or "evidence.bin") or "evidence.bin"
-    safe_name = f"{int(time.time())}_{raw_name}"
-    out_path = os.path.join(EVIDENCE_VAULT_DIR, safe_name)
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
+MAX_EVIDENCE_BYTES = 50 * 1024 * 1024  # 50 MB per evidence file
+
+
+def _safe_filename(name: str, default: str = "evidence.bin") -> str:
+    base = os.path.basename(name or "") or default
+    base = _SAFE_NAME_RE.sub("_", base).lstrip(".")[:80]
+    return base or default
+
+
+def _save_upload_limited(file: UploadFile, out_path: str, limit: int) -> int:
+    """Stream an upload to disk, aborting (and deleting) when it exceeds limit."""
+    written = 0
     with open(out_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+        while True:
+            block = file.file.read(1024 * 1024)
+            if not block:
+                break
+            written += len(block)
+            if written > limit:
+                f.close()
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+                raise HTTPException(status_code=413, detail="File too large.")
+            f.write(block)
+    return written
+
+
+@app.post("/api/evidence/upload")
+async def upload_evidence(request: Request, file: UploadFile = File(...),
+                          bookingId: str = Form(""), linkId: str = Form("")):
+    if rate_limited(f"evidence:{client_key(request)}", limit=30, window_seconds=60):
+        raise HTTPException(status_code=429, detail="Too many uploads. Please wait a moment.")
+    # Sanitised name: no path parts, no odd characters, bounded length.
+    safe_name = f"{int(time.time())}_{secrets.token_hex(4)}_{_safe_filename(file.filename)}"
+    out_path = os.path.join(EVIDENCE_VAULT_DIR, safe_name)
+    size = _save_upload_limited(file, out_path, MAX_EVIDENCE_BYTES)
 
     rec = {
         "id": _next_id["evidence"],
-        "bookingId": bookingId,
-        "linkId": linkId,
+        "bookingId": clean_text(bookingId, 64),
+        "linkId": clean_text(linkId, 64),
         "filename": safe_name,
-        "size": os.path.getsize(out_path),
+        "size": size,
         "createdAt": _now_iso(),
     }
     EVIDENCE.append(rec)
@@ -2450,7 +2759,7 @@ async def upload_evidence(file: UploadFile = File(...), bookingId: str = Form(""
     return {"status": "ok", "evidenceId": rec["id"], "file": safe_name}
 
 
-@app.get("/api/evidence")
+@app.get("/api/evidence", dependencies=[Depends(require_admin)])
 def list_evidence():
     return EVIDENCE
 
@@ -2524,7 +2833,7 @@ def share_ride(payload: ShareRideRequest, request: Request):
     """Create a live tracking link for a ride + optionally build the
     notification message for emergency contacts. Returns the track URL."""
     link = {
-        "linkId": payload.linkId or f"RIDE_{uuid.uuid4().hex[:10]}",
+        "linkId": new_link_id(payload.linkId),
         "bookingId": payload.bookingId,
         "rideCode": payload.rideCode,
         "riderName": payload.riderName or "Rider",
@@ -2564,10 +2873,11 @@ def share_ride(payload: ShareRideRequest, request: Request):
 @app.post("/api/safety/notify-contacts")
 def notify_contacts(payload: NotifyContactsRequest, request: Request):
     """Send (or preview) the ride-sharing SMS to the rider's trusted contacts."""
-    if rate_limited(f"notify:{client_key(request)}", limit=15, window_seconds=60):
+    if rate_limited(f"notify:{client_key(request)}", limit=5, window_seconds=60):
         raise HTTPException(status_code=429, detail="Too many notification requests. Please wait.")
     if not payload.contacts:
         raise HTTPException(status_code=400, detail="No contacts provided.")
+    payload.contacts = payload.contacts[:5]  # cap SMS fan-out per request
     result = _send_notifications({
         "riderName": payload.riderName,
         "driverName": payload.driverName,
@@ -2596,6 +2906,15 @@ def notify_contacts(payload: NotifyContactsRequest, request: Request):
 EARTH_RADIUS_M = 6371000.0
 ROUTE_DEVIATION_THRESHOLD_M = 500  # configurable per request
 ROUTE_CHECKS: List[Dict[str, Any]] = []
+MAX_ROUTE_CHECKS = 1000
+
+
+def _record_route_check(entry: Dict[str, Any]) -> None:
+    """Append to the route-check log, keeping only the newest entries so the
+    public endpoint can't be used to exhaust server memory."""
+    ROUTE_CHECKS.append(entry)
+    if len(ROUTE_CHECKS) > MAX_ROUTE_CHECKS:
+        del ROUTE_CHECKS[: len(ROUTE_CHECKS) - MAX_ROUTE_CHECKS]
 
 
 def haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -2647,6 +2966,8 @@ def route_safety_check(payload: RouteCheckRequest):
     if payload.currentLat is None or payload.currentLng is None:
         raise HTTPException(status_code=400, detail="currentLat/currentLng are required.")
     threshold = payload.thresholdMeters or ROUTE_DEVIATION_THRESHOLD_M
+    if not (math.isfinite(threshold) and 10 <= threshold <= 50000):
+        threshold = ROUTE_DEVIATION_THRESHOLD_M
 
     incomplete_route = payload.pickupLat is None or payload.pickupLng is None or payload.dropoffLat is None or payload.dropoffLng is None
     if incomplete_route:
@@ -2659,7 +2980,7 @@ def route_safety_check(payload: RouteCheckRequest):
             "method": "rule-based geometric check",
             "honestNote": "This is a rule-based route check (GPS vs expected route), not an ML model. It flags unusual movement; it never claims someone is in danger.",
         }
-        ROUTE_CHECKS.append({"rideCode": payload.rideCode, **result, "at": _now_iso()})
+        _record_route_check({"rideCode": payload.rideCode, **result, "at": _now_iso()})
         return result
 
     distance = distance_to_route_m(
@@ -2693,7 +3014,7 @@ def route_safety_check(payload: RouteCheckRequest):
         "recommendation": "Contact the rider to confirm their safety." if distance > threshold else "No action needed.",
         "honestNote": "Rule-based flag only — it does not claim the rider is in danger. In a real emergency, dial 112.",
     }
-    ROUTE_CHECKS.append({"rideCode": payload.rideCode, **result, "at": _now_iso()})
+    _record_route_check({"rideCode": payload.rideCode, **result, "at": _now_iso()})
     log.info("🛣️ Route check for %s: %s (%.1f m off route)", payload.rideCode, status, distance)
     return result
 
@@ -2739,6 +3060,7 @@ def check_route(
 @app.post("/api/video/stream/{link_id}/chunk")
 async def upload_video_chunk(
     link_id: str,
+    request: Request,
     file: UploadFile = File(...),
     lat: str = Form(""),
     lng: str = Form(""),
@@ -2750,11 +3072,20 @@ async def upload_video_chunk(
     MAX_VIDEO_CHUNKS chunks so the recipient can scrub through the last
     couple of minutes of footage.
     """
-    data = await file.read()
+    valid_link_id(link_id)
+    if rate_limited(f"video:{client_key(request)}:{link_id}", limit=90, window_seconds=60):
+        raise HTTPException(status_code=429, detail="Too many video uploads.")
+    # Read at most cap+1 bytes: never buffer an arbitrarily large upload.
+    data = await file.read(MAX_CHUNK_BYTES + 1)
     if not data or len(data) < 100:
         return {"status": "skipped", "reason": "chunk too small"}
     if len(data) > MAX_CHUNK_BYTES:
         return {"status": "skipped", "reason": "chunk too large"}
+    chunk_coords = parse_coords(lat or None, lng or None)
+    try:
+        duration_ms = max(0, int(float(durationMs or 0)))
+    except (TypeError, ValueError):
+        duration_ms = 0
 
     chunk = {
         "id": _next_id["video_chunk"],
@@ -2766,9 +3097,9 @@ async def upload_video_chunk(
         # the correct Content-Type — mislabeling mp4 as webm left the
         # family feed black on phones.
         "mediaType": (file.content_type or "video/webm").split(";")[0].strip() or "video/webm",
-        "durationMs": int(durationMs or 0),
-        "lat": float(lat) if lat else None,
-        "lng": float(lng) if lng else None,
+        "durationMs": duration_ms,
+        "lat": chunk_coords["lat"] if chunk_coords else None,
+        "lng": chunk_coords["lng"] if chunk_coords else None,
     }
     _next_id["video_chunk"] += 1
 
@@ -2878,13 +3209,18 @@ async def upload_video_evidence(
     api_key: str = Form(...),
 ):
     # Key comes from the environment (SMARTCAB_EVIDENCE_KEY) — never hard-coded.
-    if not api_key or not secrets.compare_digest(api_key, SMARTCAB_EVIDENCE_KEY):
-        return {"error": "Invalid Authentication Key"}
+    expected_key = _configured_evidence_key()
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="Evidence upload is not configured.")
+    if not api_key or not secrets.compare_digest(api_key.encode("utf-8"), expected_key.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Invalid Authentication Key")
 
-    raw_name = os.path.basename(file.filename or "evidence.webm") or "evidence.webm"
-    file_location = os.path.join(EVIDENCE_VAULT_DIR, f"{driver_id}_{int(time.time())}_{raw_name}")
-    with open(file_location, "wb+") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    safe_driver = _SAFE_NAME_RE.sub("_", driver_id or "")[:40] or "driver"
+    file_location = os.path.join(
+        EVIDENCE_VAULT_DIR,
+        f"{safe_driver}_{int(time.time())}_{_safe_filename(file.filename, 'evidence.webm')}",
+    )
+    _save_upload_limited(file, file_location, MAX_EVIDENCE_BYTES)
 
     return {
         "status": "SUCCESS",
@@ -2892,6 +3228,260 @@ async def upload_video_evidence(
         "file_path": file_location,
         "cloud_sync": "Pending (AWS S3)",
     }
+
+
+# ============================================================================
+# 💳 PAYMENTS — Razorpay Checkout (UPI, cards, netbanking, wallets)
+# ----------------------------------------------------------------------------
+# Flow (no card data ever touches this server):
+#   1. POST /api/payments/create-order  -> server creates a Razorpay order for
+#      the ride's SERVER-COMPUTED fare (the client can never choose the amount)
+#   2. The browser opens Razorpay Checkout with that order id.
+#   3. POST /api/payments/verify        -> we verify Razorpay's HMAC signature
+#      with the key secret before marking the ride PAID.
+#   4. POST /api/payments/webhook       -> Razorpay's signed server-to-server
+#      confirmation, so a ride is still marked PAID if the browser tab closes.
+# Anyone holding a ride (logged-in owner OR a guest with the ride's access
+# token) can pay for it. Configure with RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET /
+# RAZORPAY_WEBHOOK_SECRET. Without keys the endpoints answer 503 — they never
+# pretend a payment succeeded.
+# ============================================================================
+import urllib.request
+import urllib.error
+from starlette.concurrency import run_in_threadpool
+
+RAZORPAY_API_BASE = "https://api.razorpay.com/v1"
+PAYMENT_CURRENCY = "INR"
+_PAYMENT_LOCK = threading.Lock()
+
+
+def _razorpay_keys() -> tuple:
+    return (os.environ.get("RAZORPAY_KEY_ID", "").strip(),
+            os.environ.get("RAZORPAY_KEY_SECRET", "").strip())
+
+
+def razorpay_enabled() -> bool:
+    key_id, key_secret = _razorpay_keys()
+    return bool(key_id and key_secret)
+
+
+def _require_payments_enabled() -> None:
+    if not razorpay_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Online payments are not configured yet. Please pay the driver directly.",
+        )
+
+
+def _razorpay_request(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """POST to the Razorpay REST API (HTTP Basic auth with key id/secret)."""
+    key_id, key_secret = _razorpay_keys()
+    auth = base64.b64encode(f"{key_id}:{key_secret}".encode("utf-8")).decode("ascii")
+    req = urllib.request.Request(
+        f"{RAZORPAY_API_BASE}{path}",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Basic {auth}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:  # nosec - fixed https host
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        log.error("💳 Razorpay rejected %s: HTTP %s", path, e.code)
+        raise HTTPException(status_code=502, detail="The payment provider rejected the request. Please try again.")
+    except Exception as e:  # network down, timeout, bad JSON ...
+        log.error("💳 Razorpay request to %s failed: %s", path, e)
+        raise HTTPException(status_code=502, detail="Could not reach the payment provider. Please try again.")
+
+
+def _to_paise(amount_inr: Any) -> int:
+    return int(round(float(amount_inr) * 100))
+
+
+def _find_trip_or_404(trip_id: int) -> Dict[str, Any]:
+    trip = next((t for t in TRIPS if t.get("id") == trip_id), None)
+    if not trip:
+        raise HTTPException(status_code=404, detail="trip not found")
+    return trip
+
+
+def _find_payment_order(order_id: str):
+    for t in TRIPS:
+        for p in t.get("payments") or []:
+            if p.get("orderId") == order_id:
+                return t, p
+    return None, None
+
+
+def _mark_trip_paid(trip: Dict[str, Any], order: Dict[str, Any], payment_id: str, method: Optional[str] = None) -> bool:
+    """Idempotent: verify + webhook may both report the same payment."""
+    with _PAYMENT_LOCK:
+        if order.get("status") == "PAID":
+            return False
+        order["status"] = "PAID"
+        order["paymentId"] = payment_id
+        order["method"] = method
+        order["paidAt"] = _now_iso()
+        trip["paymentStatus"] = "PAID"
+        trip["paidAt"] = order["paidAt"]
+        trip["amountPaid"] = round(order["amount"] / 100, 2)
+        _persist_core_data("trips")
+    log.info("💳 Ride %s PAID (₹%.2f, payment %s)", trip.get("rideCode"), order["amount"] / 100, payment_id)
+    return True
+
+
+class PaymentOrderRequest(BaseModel):
+    tripId: int
+
+
+class PaymentVerifyRequest(BaseModel):
+    tripId: int
+    razorpay_order_id: str
+    razorpay_payment_id: str
+    razorpay_signature: str
+
+
+@app.get("/api/payments/config")
+def payments_config():
+    """Public: tells the frontend whether to show a Pay button (the key id is
+    meant to be public — only the key SECRET must stay on the server)."""
+    key_id, _ = _razorpay_keys()
+    return {"enabled": razorpay_enabled(), "keyId": key_id if razorpay_enabled() else None,
+            "currency": PAYMENT_CURRENCY, "provider": "razorpay"}
+
+
+@app.post("/api/payments/create-order")
+def create_payment_order(payload: PaymentOrderRequest, request: Request):
+    if rate_limited(f"pay-order:{client_key(request)}", limit=15, window_seconds=60):
+        raise HTTPException(status_code=429, detail="Too many payment attempts. Please wait a moment.")
+    _require_payments_enabled()
+    trip = _find_trip_or_404(payload.tripId)
+    authorize_trip(request, trip)  # owner, ride-token holder (guest) or admin
+    if trip.get("status") == "CANCELLED":
+        raise HTTPException(status_code=400, detail="This ride was cancelled — nothing to pay.")
+    try:
+        amount = _to_paise(trip.get("fare") or 0)
+    except (TypeError, ValueError):
+        amount = 0
+    if amount < 100:  # Razorpay minimum is ₹1
+        raise HTTPException(status_code=400, detail="This ride has no payable amount.")
+
+    def _open_order():
+        return next((p for p in trip.setdefault("payments", [])
+                     if p.get("status") == "CREATED" and p.get("amount") == amount), None)
+
+    with _PAYMENT_LOCK:
+        if trip.get("paymentStatus") == "PAID":
+            raise HTTPException(status_code=409, detail="This ride is already paid.")
+        order = _open_order()
+    if order is None:
+        # Network call happens OUTSIDE the lock so a slow provider can't stall the server.
+        rz = _razorpay_request("/orders", {
+            "amount": amount,
+            "currency": PAYMENT_CURRENCY,
+            "receipt": str(trip.get("rideCode") or f"SC-{trip.get('id')}")[:40],
+            "notes": {"tripId": str(trip.get("id")), "rideCode": str(trip.get("rideCode") or "")},
+        })
+        order_id = rz.get("id") if isinstance(rz, dict) else None
+        if not isinstance(order_id, str) or not order_id or rz.get("amount") != amount:
+            log.error("💳 Unexpected Razorpay order response for trip %s", trip.get("id"))
+            raise HTTPException(status_code=502, detail="The payment provider returned an unexpected response.")
+        with _PAYMENT_LOCK:
+            if trip.get("paymentStatus") == "PAID":
+                raise HTTPException(status_code=409, detail="This ride is already paid.")
+            order = _open_order()  # a concurrent request may have created one meanwhile
+            if order is None:
+                order = {"orderId": order_id, "amount": amount, "currency": PAYMENT_CURRENCY,
+                         "status": "CREATED", "createdAt": _now_iso()}
+                trip.setdefault("payments", []).append(order)
+                trip.setdefault("paymentStatus", "UNPAID")
+                _persist_core_data("trips")
+
+    key_id, _ = _razorpay_keys()
+    return {
+        "orderId": order["orderId"],
+        "amount": order["amount"],          # paise, as Razorpay Checkout expects
+        "amountInr": round(order["amount"] / 100, 2),
+        "currency": order["currency"],
+        "keyId": key_id,
+        "rideCode": trip.get("rideCode"),
+        "description": f"Ride {trip.get('rideCode') or trip.get('id')}",
+    }
+
+
+@app.post("/api/payments/verify")
+def verify_payment(payload: PaymentVerifyRequest, request: Request):
+    if rate_limited(f"pay-verify:{client_key(request)}", limit=20, window_seconds=60):
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait a moment.")
+    _require_payments_enabled()
+    trip = _find_trip_or_404(payload.tripId)
+    authorize_trip(request, trip)
+    order = next((p for p in trip.get("payments") or [] if p.get("orderId") == payload.razorpay_order_id), None)
+    if not order:
+        raise HTTPException(status_code=404, detail="Unknown payment order for this ride.")
+    _, key_secret = _razorpay_keys()
+    expected = hmac.new(
+        key_secret.encode("utf-8"),
+        f"{payload.razorpay_order_id}|{payload.razorpay_payment_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not secrets.compare_digest(expected.encode("utf-8"), payload.razorpay_signature.encode("utf-8")):
+        log.warning("💳 Bad payment signature for trip %s", trip.get("id"))
+        raise HTTPException(status_code=400, detail="Payment verification failed. If money was deducted it will be refunded automatically.")
+    _mark_trip_paid(trip, order, payload.razorpay_payment_id)
+    return {"status": "PAID", "rideCode": trip.get("rideCode"), "amountInr": round(order["amount"] / 100, 2),
+            "paymentId": order.get("paymentId")}
+
+
+@app.post("/api/payments/webhook")
+async def razorpay_webhook(request: Request):
+    """Razorpay → server confirmation. Authenticated by the HMAC of the RAW
+    body with RAZORPAY_WEBHOOK_SECRET (set the same secret in the Razorpay
+    dashboard → Webhooks, events: payment.captured, order.paid, payment.failed)."""
+    secret = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="Webhook secret is not configured.")
+    raw = await request.body()
+    signature = request.headers.get("x-razorpay-signature", "")
+    expected = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    if not signature or not secrets.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
+        raise HTTPException(status_code=400, detail="Invalid webhook signature.")
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Malformed webhook body.")
+
+    name = event.get("event")
+    entity = (((event.get("payload") or {}).get("payment") or {}).get("entity")) or {}
+    order_id = entity.get("order_id")
+    if order_id:
+        trip, order = _find_payment_order(order_id)
+        if order is None:
+            log.warning("💳 Webhook %s for unknown order %s", name, order_id)
+        elif name in ("payment.captured", "order.paid"):
+            if int(entity.get("amount") or -1) == order["amount"] and entity.get("status") in (None, "captured"):
+                await run_in_threadpool(_mark_trip_paid, trip, order, entity.get("id") or "", entity.get("method"))
+            else:
+                log.error("💳 Webhook amount/status mismatch for order %s — NOT marking paid", order_id)
+        elif name == "payment.failed":
+            order["lastError"] = clean_text((entity.get("error_description") or "payment failed"), 200)
+            _persist_core_data("trips")
+    return {"status": "ok"}
+
+
+@app.get("/api/admin/payments", dependencies=[Depends(require_admin)])
+def admin_list_payments():
+    rows = []
+    for t in TRIPS:
+        for p in t.get("payments") or []:
+            rows.append({"rideCode": t.get("rideCode"), "tripId": t.get("id"), "riderName": t.get("riderName"),
+                         "amountInr": round(p.get("amount", 0) / 100, 2), "status": p.get("status"),
+                         "paymentId": p.get("paymentId"), "method": p.get("method"),
+                         "createdAt": p.get("createdAt"), "paidAt": p.get("paidAt")})
+    rows.sort(key=lambda r: r.get("createdAt") or "", reverse=True)
+    return {"enabled": razorpay_enabled(),
+            "collectedInr": round(sum(r["amountInr"] for r in rows if r["status"] == "PAID"), 2),
+            "payments": rows}
 
 
 # ---------------------------------------------------------------------------
@@ -2914,6 +3504,7 @@ def _admin_stats() -> Dict[str, Any]:
         "totalRides": len(TRIPS),
         "activeShareLinks": len(online_share_links),
         "totalUsers": len(USERS),
+        "paymentsCollectedInr": round(sum(float(t.get("amountPaid") or 0) for t in TRIPS), 2),
         "ts": _now_iso(),
     }
 
@@ -3059,18 +3650,19 @@ class RiderVerifyUpdate(BaseModel):
 
 
 @app.post("/api/trips/{trip_id}/rider-verify")
-def rider_verify(trip_id: int, payload: RiderVerifyUpdate):
+def rider_verify(trip_id: int, payload: RiderVerifyUpdate, request: Request):
     """Driver records that the rider's identity was verified at pickup.
     This is the driver's proof — the rider who books is the rider who rides."""
     trip = next((t for t in TRIPS if t.get("id") == trip_id), None)
     if not trip:
         raise HTTPException(status_code=404, detail="trip not found")
+    authorize_trip(request, trip)  # was open to anyone (and leaked the ride's access token)
     trip["riderVerified"] = bool(payload.verified)
     trip["riderVerifiedAt"] = _now_iso()
-    trip["riderVerificationMethod"] = payload.method
+    trip["riderVerificationMethod"] = clean_text(payload.method, 80)
     _persist_core_data("trips")
     log.info("🪪 Trip %s: rider verification %s", trip.get("rideCode"), payload.verified)
-    return {"status": "ok", "trip": trip}
+    return {"status": "ok", "trip": _strip_trip_secret(trip)}
 
 
 class DriverAlertCreate(BaseModel):
@@ -3089,7 +3681,8 @@ def create_driver_alert(trip_id: int, payload: DriverAlertCreate, request: Reque
     trip = next((t for t in TRIPS if t.get("id") == trip_id), None)
     if not trip:
         raise HTTPException(status_code=404, detail="trip not found")
-    reason = (payload.reason or "").strip()
+    authorize_trip(request, trip)
+    reason = clean_text(payload.reason, 300)
     if not reason or len(reason) < 3:
         raise HTTPException(status_code=400, detail="Please describe the concern.")
     alert = {
@@ -3098,11 +3691,11 @@ def create_driver_alert(trip_id: int, payload: DriverAlertCreate, request: Reque
         "rideCode": trip.get("rideCode") or f"SC-{trip.get('id')}",
         "driverName": (trip.get("driver") or {}).get("name", ""),
         "driverPlate": (trip.get("driver") or {}).get("plate", ""),
-        "riderName": payload.riderName or trip.get("riderName", ""),
+        "riderName": clean_text(payload.riderName, 80) or trip.get("riderName", ""),
         "pickup": trip.get("pickupLocation", ""),
         "dropoff": trip.get("dropoffLocation", ""),
         "reason": reason,
-        "notes": (payload.notes or "").strip(),
+        "notes": clean_text(payload.notes, 1000),
         "evidence": [],          # optional photo/video uploads
         "status": "OPEN",
         "createdAt": _now_iso(),
@@ -3115,8 +3708,14 @@ def create_driver_alert(trip_id: int, payload: DriverAlertCreate, request: Reque
 
 
 @app.post("/api/trips/{trip_id}/driver-alerts/{alert_id}/evidence")
-async def upload_driver_alert_evidence(trip_id: int, alert_id: int, file: UploadFile = File(...)):
+async def upload_driver_alert_evidence(trip_id: int, alert_id: int, request: Request, file: UploadFile = File(...)):
     """Optional photo evidence attached to a driver report."""
+    if rate_limited(f"alert-evidence:{client_key(request)}", limit=10, window_seconds=60):
+        raise HTTPException(status_code=429, detail="Too many uploads. Please wait a moment.")
+    _trip = next((t for t in TRIPS if t.get("id") == trip_id), None)
+    if _trip is None:
+        raise HTTPException(status_code=404, detail="trip not found")
+    authorize_trip(request, _trip)
     alert = next((a for a in DRIVER_ALERTS if a.get("id") == alert_id and a.get("tripId") == trip_id), None)
     if not alert:
         raise HTTPException(status_code=404, detail="alert not found")
@@ -3511,12 +4110,13 @@ def _trip_share_link(trip):
 
 
 def _agent_resolve_active_ride(request: Request, ride_code: str):
-    """Find the ride the rider is talking about: explicit code first, then the
-    logged-in user's active ride, then the most recently started active ride
-    (guest demo sessions book and chat in the same browser)."""
+    """Find the ride the rider is talking about — but ONLY a ride the caller
+    is entitled to (owner login, X-Trip-Token, or admin). Ride codes are
+    sequential, so a code alone is never enough, and there is no "newest
+    active ride" fallback that could expose a stranger's ride."""
     if ride_code:
         t = _find_trip_by_code(ride_code)
-        if t:
+        if t and caller_can_access_trip(request, t):
             return t
     user = get_auth_user(request)
     if user:
@@ -3524,20 +4124,32 @@ def _agent_resolve_active_ride(request: Request, ride_code: str):
                 if str(t.get("userId")) == str(user.get("id")) and t.get("status") in ACTIVE_RIDE_STATUSES]
         if mine:
             return max(mine, key=lambda t: t.get("createdAt") or "")
-    _dt = __import__("datetime")
-    cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=6)).isoformat()
-    recent = [t for t in TRIPS
-              if t.get("status") in ACTIVE_RIDE_STATUSES and (t.get("createdAt") or "") >= cutoff]
-    if recent:
-        return max(recent, key=lambda t: t.get("createdAt") or "")
     return None
+
+
+import contextvars
+
+# Set per /api/agent request: the ONE ride code the LLM tools may touch.
+# None = direct (internal / test) call, "" = the caller has no accessible ride.
+_AGENT_ALLOWED_RIDE: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "agent_allowed_ride", default=None)
+
+
+def _agent_trip(ride_code: str):
+    """Resolve the ride for an agent tool. Inside an HTTP request the model's
+    own ride_code argument is ignored (it could be prompt-injected) and the
+    caller's authorised ride is used instead."""
+    allowed = _AGENT_ALLOWED_RIDE.get()
+    if allowed is None:
+        return _find_trip_by_code(ride_code)
+    return _find_trip_by_code(allowed) if allowed else None
 
 
 # --- Agent tools (plain functions; wrapped with langchain_core.tool lazily) ---
 
 def agent_get_ride_status(ride_code: str = "") -> str:
     """Get the REAL status of a ride: driver name & plate, car model, route, fare, last known location, and the family share link. Always use this before answering any question about the ride, the driver, or the location. The ride_code (like 'SC-12') is given in the context."""
-    trip = _find_trip_by_code(ride_code)
+    trip = _agent_trip(ride_code)
     if not trip:
         return "No active ride found for that ride code. If the rider has not booked yet, tell them to book a ride first."
     link = _trip_share_link(trip)
@@ -3558,14 +4170,14 @@ def agent_get_ride_status(ride_code: str = "") -> str:
 
 def agent_share_live_location(ride_code: str = "") -> str:
     """Create (or reuse) a private live-tracking link that the rider's family can open in a normal browser. Use when the rider wants to share the location, or wants family to track the ride."""
-    trip = _find_trip_by_code(ride_code)
+    trip = _agent_trip(ride_code)
     if not trip:
         return "Could not share: no active ride found for that ride code."
     link = _trip_share_link(trip)
     _dt = __import__("datetime")
     if not link:
         link = {
-            "linkId": f"RIDE_{uuid.uuid4().hex[:10]}",
+            "linkId": new_link_id(),
             "bookingId": str(trip.get("id")),
             "riderName": trip.get("riderName") or "Rider",
             "driverName": (trip.get("driver") or {}).get("name") or "Verified Driver",
@@ -3595,7 +4207,7 @@ def agent_share_live_location(ride_code: str = "") -> str:
 
 def agent_trigger_sos(ride_code: str = "", reason: str = "") -> str:
     """Fire a REAL SOS for a ride: marks it DANGER, records an emergency log with driver, route and location, and attaches the rider's saved emergency contacts. Use IMMEDIATELY when the rider is in danger, asks for help, or explicitly wants SOS."""
-    trip = _find_trip_by_code(ride_code)
+    trip = _agent_trip(ride_code)
     if not trip:
         return ("Could not fire SOS: no active ride found for that ride code. Ask the rider for their "
                 "ride code (like SC-12) or tell them to use the SOS button in the app.")
@@ -3636,7 +4248,7 @@ def agent_trigger_sos(ride_code: str = "", reason: str = "") -> str:
 
 def agent_report_driver(ride_code: str = "", reason: str = "") -> str:
     """File a REAL report about a driver (unsafe driving, rude behaviour, etc.) with the ride code attached so the owner can review it. Use when the rider wants to report or complain about a driver."""
-    trip = _find_trip_by_code(ride_code) if ride_code else None
+    trip = _agent_trip(ride_code) if ride_code else None
     next_id = max([int(r.get("id", 0)) for r in SUPPORT_REQUESTS] or [0]) + 1
     req = {
         "id": next_id,
@@ -3834,7 +4446,9 @@ def ai_safety_agent(payload: AgentQuery, request: Request):
             )
 
         try:
-            result = _AGENT_EXECUTOR.submit(_call).result(timeout=_AGENT_TIMEOUT_SECONDS)
+            ctx = contextvars.copy_context()
+            ctx.run(_AGENT_ALLOWED_RIDE.set, (active_trip or {}).get("rideCode") or "")
+            result = _AGENT_EXECUTOR.submit(ctx.run, _call).result(timeout=_AGENT_TIMEOUT_SECONDS)
             last = result["messages"][-1]
             if isinstance(last, dict):
                 raw_content = last.get("content")

@@ -12,7 +12,8 @@ import {
 import { MapContainer, TileLayer, Marker, useMap, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 
-import { API_BASE, authHeaders } from './api';
+import { API_BASE, authHeaders, rememberTrip, tripHeaders, newShareLinkId } from './api';
+import PayButton from './components/PayButton';
 
 // 📱 Pick a MediaRecorder mimeType the browser can ACTUALLY record in.
 // Order matters: H.264/MP4 first because it plays on iOS Safari, Android
@@ -426,6 +427,8 @@ const BookRide = () => {
         docType === 'vehicle' ? 'vehiclePhoto' : 'policeCertificate',
         file
       );
+      // The applicant's secret token (returned only when applying) authorises uploads.
+      fd.append('uploadToken', driverApplicationResult.uploadToken || '');
       const res = await fetch(`${PYTHON_API}/api/drivers/apply/${driverApplicationResult.id}/documents`, {
         method: 'POST',
         body: fd,
@@ -1014,7 +1017,7 @@ const BookRide = () => {
     // key every time — that mismatch was breaking live video streaming.
     const linkKey = shareableLocationLink
       ? shareableLocationLink.split('/track/')[1]
-      : (streamLinkId || `RIDE_${currentBookingId}_${Date.now().toString(36)}`);
+      : (streamLinkId || newShareLinkId());
     setStreamLinkId(linkKey);
 
     const stream = videoRef.current.srcObject;
@@ -1160,7 +1163,7 @@ const BookRide = () => {
     // so the video chunks and the shared link always share ONE ID.
     const linkId = shareableLocationLink
       ? shareableLocationLink.split('/track/')[1]
-      : (streamLinkId || `RIDE_${bookingId}_${Date.now().toString(36)}`);
+      : (streamLinkId || newShareLinkId());
     setStreamLinkId(linkId);
 
   // Use the rider's own origin so the link works on Vercel AND in local
@@ -1598,7 +1601,8 @@ const BookRide = () => {
     }
     try {
       const res = await fetch(`${PYTHON_API}/api/bookings/${currentBookingId}/sos`, {
-        method: "PUT"
+        method: "PUT",
+        headers: { ...authHeaders(), ...tripHeaders(currentBookingId) },
       });
       if (res.ok) {
         const updated = await res.json();
@@ -1656,7 +1660,7 @@ const BookRide = () => {
     try {
       const res = await fetch(`${PYTHON_API}/api/trips/${currentBookingId}/rider-verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        headers: { 'Content-Type': 'application/json', ...authHeaders(), ...tripHeaders(currentBookingId) },
         body: JSON.stringify({ verified: true, method: 'In-person ID check at pickup' }),
       });
       const data = await res.json();
@@ -1691,7 +1695,7 @@ const BookRide = () => {
     try {
       const res = await fetch(`${PYTHON_API}/api/trips/${currentBookingId}/driver-alert`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        headers: { 'Content-Type': 'application/json', ...authHeaders(), ...tripHeaders(currentBookingId) },
         body: JSON.stringify({
           reason: driverAlertReason.trim(),
           notes: driverAlertNotes.trim(),
@@ -1845,6 +1849,7 @@ const BookRide = () => {
           // If the backend returned a real ID, use it instead
           if (savedBooking && savedBooking.id) {
             setCurrentBookingId(savedBooking.id);
+            rememberTrip(savedBooking); // keep the ride's secret token (guests have no login)
             console.log("✅ Booking saved to Smart Security AI Cab Python backend:", savedBooking);
           }
         }
@@ -3624,6 +3629,9 @@ const BookRide = () => {
                                 Your report is tied to this ride. If you were not at fault, an admin will review it and mark you <strong>EXONERATED</strong>.
                               </p>
                             </div>
+
+                            {/* 💳 Pay for this ride (UPI / cards / netbanking) */}
+                            <PayButton tripId={currentBookingId} className="mb-4" />
 
                             <div className="flex gap-3">
                               {rideProgress === 100 ? (

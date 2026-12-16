@@ -44,17 +44,54 @@ The app now runs like a real product instead of a demo:
 
 | Variable | Purpose | Default (dev) |
 |---|---|---|
-| `SMARTCAB_SECRET_KEY` | Signs auth tokens | `dev-only-secret-change-me` |
-| `SMARTCAB_ADMIN_KEY` | Admin dashboard key | `smartcab-admin-dev-key` |
-| `SMARTCAB_EVIDENCE_KEY` | Evidence upload key | legacy dev key |
-| `SMARTCAB_CORS_ORIGINS` | Comma-separated allowed origins | `*` (dev) |
-| `SMARTCAB_DEBUG` | Enables `/api/debug/*` | off |
+| `SMARTCAB_SECRET_KEY` | Signs auth tokens | none — random per boot if unset (logins reset on restart) |
+| `SMARTCAB_ADMIN_KEY` | Admin dashboard key | none — **admin stays locked until set** |
+| `SMARTCAB_EVIDENCE_KEY` | Evidence upload key | none — upload endpoint disabled until set |
+| `SMARTCAB_CORS_ORIGINS` | Comma-separated allowed origins | `*` (set to your Vercel URL in production) |
+| `SMARTCAB_DEBUG` | Local dev only: `/api/debug/*` + public dev keys | off |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Online payments (UPI / cards / netbanking) | unset → payments off |
+| `RAZORPAY_WEBHOOK_SECRET` | Verifies Razorpay's server-to-server confirmations | unset → webhook returns 503 |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` | Real SMS to emergency contacts | unset → preview only |
 | `DATABASE_URL` | Postgres (Supabase) persistence | unset → in-memory + disk |
 
 Set `SMARTCAB_SECRET_KEY`, `SMARTCAB_ADMIN_KEY` and `SMARTCAB_CORS_ORIGINS` in production.
 
-**Demo login:** `aayushi@example.com` / `smartcab123` · **Admin key:** `smartcab-admin-dev-key`
+**Local development only** (`SMARTCAB_DEBUG=true`): demo login `aayushi@example.com` / `smartcab123`,
+admin key `smartcab-admin-dev-key`. These public values are **rejected when `SMARTCAB_DEBUG` is off**, so a
+production deploy can never be opened with a key that is written in this README.
+
+## 💳 Online payments (Razorpay)
+
+Riders — logged in **or guests** — can pay for a ride with UPI, cards, netbanking or wallets from the booking
+screen and from **My Rides**. Card/UPI details never touch this server.
+
+1. Create a Razorpay account → **Settings → API Keys** (start with *Test mode* keys `rzp_test_…`).
+2. In Render set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`.
+3. In Razorpay **Settings → Webhooks** add `https://<your-render-service>.onrender.com/api/payments/webhook`,
+   events `payment.captured`, `order.paid`, `payment.failed`; put the secret you choose into `RAZORPAY_WEBHOOK_SECRET`.
+4. Redeploy. The **Pay** button appears automatically (`GET /api/payments/config` → `enabled: true`).
+   Test with Razorpay's test UPI/card details, then switch to Live keys when you are ready.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/payments/config` | Public: is payment enabled + public key id |
+| `POST /api/payments/create-order` | Creates an order for the ride's **server-computed fare** (never a client amount) |
+| `POST /api/payments/verify` | Verifies Razorpay's HMAC signature, then marks the ride `PAID` |
+| `POST /api/payments/webhook` | Signed confirmation from Razorpay (works even if the rider closes the tab) |
+| `GET /api/admin/payments` | Admin: all orders + total collected (`X-Admin-Key`) |
+
+Fares are always recomputed on the server when a ride is booked, so a tampered request cannot lower the price.
+Without Razorpay keys nothing is charged and the API answers `503` — it never fakes a payment.
+
+## 🔐 Security notes
+
+- Ride data is private: `GET /api/trips` is admin/owner-scoped; a single ride needs the owner's login or the
+  ride's secret `X-Trip-Token` (returned once at booking and kept by the browser — this is how guests work).
+- Live-share link ids are random 24+ character secrets (they protect live location and camera) and are validated
+  before touching the filesystem.
+- The AI assistant can only read or act on a ride the caller can prove they own.
+- Wrong admin keys are rate-limited; uploads are size-capped and filenames sanitised; `/api/evidence` is admin-only.
+- If a real password ever lived in `database/*.json` (now redacted) it is still in git history — **change it**.
 
 ## 🚀 Deploy: Render (backend) + Vercel (frontend)
 

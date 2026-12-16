@@ -65,6 +65,59 @@ export function storeAuth(user) {
   localStorage.setItem('smartcab_user', JSON.stringify(safeUser));
 }
 
+// ---------------------------------------------------------------------------
+// 🎫 RIDE ACCESS TOKENS — every booking returns a secret `accessToken` once.
+// Guests (no account) prove they own a ride by sending it as `X-Trip-Token`.
+// We remember the last few in localStorage, keyed by trip id.
+// ---------------------------------------------------------------------------
+const TRIP_TOKENS_KEY = 'smartcab_trip_tokens';
+
+function readTripTokens() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(TRIP_TOKENS_KEY) || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) { return {}; }
+}
+
+/** Call with the booking response so the browser can act on this ride later. */
+export function rememberTrip(trip) {
+  if (!trip || trip.id == null || !trip.accessToken) return;
+  try {
+    const all = readTripTokens();
+    all[String(trip.id)] = trip.accessToken;
+    const ids = Object.keys(all);
+    // keep only the 20 most recent rides
+    ids.slice(0, Math.max(0, ids.length - 20)).forEach((id) => delete all[id]);
+    localStorage.setItem(TRIP_TOKENS_KEY, JSON.stringify(all));
+  } catch (e) { /* storage unavailable */ }
+}
+
+export function getTripToken(tripId) {
+  if (tripId == null) return null;
+  return readTripTokens()[String(tripId)] || null;
+}
+
+/** Headers proving ownership of a ride (empty object when we have no token). */
+export function tripHeaders(tripId) {
+  const token = getTripToken(tripId);
+  return token ? { 'X-Trip-Token': token } : {};
+}
+
+/**
+ * Unguessable id for a live-share link. The link id IS the secret protecting a
+ * rider's live location and camera feed, so it must come from a CSPRNG —
+ * never from a booking id or a timestamp.
+ */
+export function newShareLinkId() {
+  const bytes = new Uint8Array(18);
+  (typeof crypto !== 'undefined' && crypto.getRandomValues
+    ? crypto.getRandomValues(bytes)
+    : bytes.forEach((_, i) => { bytes[i] = Math.floor(Math.random() * 256); }));
+  const b64 = btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `RIDE_${b64}`; // 5 + 24 chars, [A-Za-z0-9_-] only
+}
+
 export function getAdminKey() {
   try {
     return sessionStorage.getItem('smartcab_admin_key') || '';
